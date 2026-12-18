@@ -1,442 +1,523 @@
-//
-//  ContentView.swift
-//  Water
-//
-//  Created by Yousef Jawdat on 12/01/2026.
-//
-
 import SwiftUI
+import simd
 
 #if os(macOS)
 import AppKit
-typealias ViewRepresentable = NSViewRepresentable
 #elseif os(iOS)
 import UIKit
-typealias ViewRepresentable = UIViewRepresentable
 #endif
 
-// MARK: - Main Content View
 struct WaterView: View {
-    @StateObject var engine = WaterSimulationEngine()
+    @StateObject private var engine = WaterSimulationEngine()
     var onExit: (() -> Void)? = nil
+
+    #if os(macOS)
+    @State private var isEditing = false
+    #else
+    @State private var isEditing = true
+    #endif
     @State private var showUI = true
-    @State private var hideTimer: Timer?
-    
+    @State private var controlsHidden = false
+    @State private var isDrawerOpen = false
+    @State private var revealTask: Task<Void, Never>?
+    @State private var spawnCount = Float(WaterSimulationEngine.defaultParticleCount)
+
+    private var isRunning: Bool {
+        !isEditing && !engine.isPaused && engine.settings.timeScale > 0
+    }
+
     var body: some View {
-        ZStack(alignment: .top) {
-            simulationView
-            if showUI {
-                TopGlassDock(engine: engine, onExit: onExit)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.9)),
-                        removal: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.9))
-                    ))
-                    .padding(.top, 20) // Floating offset
-            }
-        }
-        .background(Color(red: 0.76, green: 0.70, blue: 0.50))
-        .ignoresSafeArea()
-    }
-    
-    private func startHideTimer() {
-        hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { _ in
-            withAnimation(.easeInOut(duration: 0.5)) {
-                showUI = true
-            }
-        }
-    }
-    
-    private func resetHideTimer() {
-        hideTimer?.invalidate()
-        hideTimer = nil
-    }
-    
-    // Sub-View: Simulation & Interaction
-    var simulationView: some View {
-        SimulationContainer(engine: engine, onInteractionStart: {
-            resetHideTimer()
-            withAnimation(.easeInOut(duration: 0.3)) {
-                showUI = false
-            }
-        }, onInteractionEnd: {
-            startHideTimer()
-        }, onDoubleTap: {
-            withAnimation(.easeInOut(duration: 0.3)) {
-                showUI = true
-            }
-        })
-    }
-}
-
-// MARK: - Unified Integrated Toolbar
-struct TopGlassDock: View {
-    @ObservedObject var engine: WaterSimulationEngine
-    var onExit: (() -> Void)? = nil
-    @State private var isCollapsed = true
-    
-    var body: some View {
-        VStack(spacing: 0) {
-            // Expanded Controls (Glass Panel)
-            if !isCollapsed {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 25) {
-                        // Header
-                        HStack {
-                            Text("SIMULATION CONTROL")
-                                .font(.system(size: 14, weight: .black))
-                                .tracking(2)
-                                .foregroundColor(.white)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 4)
-                        
-                        // 1. RENDER SECTION
-                        ControlSection(title: "DISPLAY", icon: "eye.fill") {
-                            VStack(spacing: 16) {
-                                RenderModeSwitcher(selectedMode: $engine.settings.renderMode)
-                                
-                                VStack(spacing: 12) {
-                                    SliderItem(label: "Refraction", icon: "aqi.medium", value: $engine.settings.refractStrength, range: 0...0.1)
-                                        .disabled(engine.settings.renderMode != .liquid)
-                                        .opacity(engine.settings.renderMode == .liquid ? 1.0 : 0.5)
-                                    
-                                    SliderItem(label: "Glow", icon: "sun.max.fill", value: $engine.settings.sssIntensity, range: 0...2.0)
-                                        .disabled(engine.settings.renderMode != .liquid)
-                                        .opacity(engine.settings.renderMode == .liquid ? 1.0 : 0.5)
-
-                                    if engine.settings.renderMode == .pixels {
-                                        SliderItem(label: "Pixel Size", icon: "square.grid.2x2", value: $engine.settings.pixelSize, range: 1.0...10.0)
-                                    }
-                                }
-                            }
-                        }
-                        
-                        // 2. PHYSICS SECTION
-                        ControlSection(title: "PHYSICS", icon: "atom") {
-                            VStack(spacing: 16) {
-                                HStack(spacing: 10) {
-                                    IconToggle(isOn: $engine.settings.useGravity, icon: "arrow.down", label: "GRAVITY")
-                                    #if os(iOS)
-                                    IconToggle(isOn: $engine.settings.useGyro, icon: "iphone.gen3", label: "TILT")
-                                    #endif
-                                    IconToggle(isOn: $engine.settings.useHydrogenMod, icon: "hexagon.fill", label: "H-BOND")
-                                }
-                                
-                                SliderItem(label: "Growth", icon: "arrow.up.left.and.arrow.down.right", value: $engine.settings.volumeExpansion, range: 1.0...4.0)
-                                SliderItem(label: "Surface", icon: "app.dashed", value: $engine.settings.surfaceTension, range: 0.0...2.0)
-                                SliderItem(label: "Time", icon: "clock.fill", value: $engine.settings.timeScale, range: 0.0...2.0)
-                            }
-                        }
-                        
-                        // 3. INTERACTION & PRESETS
-                        ControlSection(title: "INTERACT", icon: "hand.tap.fill") {
-                            VStack(spacing: 16) {
-                                Picker("Mode", selection: $engine.settings.interactionMode) {
-                                    Text("SOLID").tag(0)
-                                    Text("VORTEX").tag(1)
-                                    Text("FORCE").tag(2)
-                                    Text("EMIT").tag(3)
-                                }
-                                .pickerStyle(.segmented)
-                                
-                                if engine.settings.interactionMode == 2 {
-                                    SliderItem(label: "Strength", icon: "burst.fill", value: $engine.settings.interactionStrength, range: 0.1...3.0)
-                                }
-                                
-                                Grid(horizontalSpacing: 10, verticalSpacing: 10) {
-                                    GridRow {
-                                        PresetButton(title: "POOL", icon: "water.waves", action: { engine.resetToHexagonalPool() })
-                                        PresetButton(title: "DAM", icon: "square.split.2x1.fill", action: { engine.resetToDamBreak() })
-                                    }
-                                    GridRow {
-                                        PresetButton(title: "SPLASH", icon: "drop.fill", action: { engine.resetToCenterSplash() })
-                                        PresetButton(title: "RANDOM", icon: "dice.fill", action: { engine.resetToRandom() })
-                                    }
-                                }
-                                
-                                HStack(spacing: 10) {
-                                    Button(action: { engine.resetSimulation() }) {
-                                        Label("RESET EVERYTHING", systemImage: "arrow.counterclockwise")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 12)
-                                            .background(.red.opacity(0.15))
-                                            .foregroundColor(.red)
-                                            .clipShape(Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    
-                                    Button(action: { engine.isPaused.toggle() }) {
-                                        Image(systemName: engine.isPaused ? "play.fill" : "pause.fill")
-                                            .font(.system(size: 14, weight: .bold))
-                                            .frame(width: 50, height: 40)
-                                            .background(engine.isPaused ? Color.green.opacity(0.2) : Color.white.opacity(0.1))
-                                            .foregroundColor(engine.isPaused ? .green : .white)
-                                            .clipShape(Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                    .padding(25)
-                }
-                .frame(maxWidth: 400) // Floating Island Width
-                .background {
-                    RoundedRectangle(cornerRadius: 35)
-                        .fill(.ultraThinMaterial)
-                        .shadow(color: .black.opacity(0.3), radius: 30, x: 0, y: 15)
-                }
-                .overlay(
-                    RoundedRectangle(cornerRadius: 35)
-                        .stroke(.white.opacity(0.2), lineWidth: 0.5)
-                )
-                .transition(.asymmetric(
-                    insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.8)),
-                    removal: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.8))
-                ))
-                .padding(.bottom, 20)
-            }
-            
-            // Phase 58: Unified Top Bar (Exit Left, Menu Right)
-            HStack(spacing: 12) {
-                // Exit Button (Left) - Standardized Back Position
-                Button(action: { onExit?() }) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("LAB")
-                            .font(.system(size: 10, weight: .black))
-                            .tracking(1)
-                    }
-                    .foregroundColor(.white)
-                    .frame(height: 38)
-                    .padding(.horizontal, 16)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.15), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.1), radius: 10, x: 0, y: 5)
-                }
-                .buttonStyle(SpringScaleButtonStyle())
-                
-                Spacer()
-                
-                // Menu Button (Right) - Glass Capsule
-                Button(action: {
-                    withAnimation(.spring(response: 0.5, dampingFraction: 0.8)) {
-                        isCollapsed.toggle()
-                    }
-                }) {
-                    HStack(spacing: 8) {
-                        Text(isCollapsed ? "COMMAND" : "CLOSE")
-                            .font(.system(size: 10, weight: .black))
-                            .tracking(1.5)
-                        
-                        Image(systemName: isCollapsed ? "slider.horizontal.3" : "chevron.up")
-                            .font(.system(size: 12, weight: .bold))
-                    }
-                    .foregroundColor(.white)
-                    .frame(height: 38)
-                    .padding(.horizontal, 20)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(.white.opacity(0.15), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.1), radius: 10, x: 0, y: 5)
-                }
-                .buttonStyle(SpringScaleButtonStyle())
-            }
-            .frame(maxWidth: 400) // Match Island Width
-            .padding(.top, 10)
-            .padding(.horizontal, 20)
-            .zIndex(100)
-        }
-    }
-}
-
-// MARK: - UI Helpers
-
-struct ControlSection<Content: View>: View {
-    let title: String
-    let icon: String
-    let content: Content
-    
-    init(title: String, icon: String, @ViewBuilder content: () -> Content) {
-        self.title = title
-        self.icon = icon
-        self.content = content()
-    }
-    
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label {
-                Text(title)
-                    .font(.system(size: 10, weight: .black))
-                    .tracking(1.5)
-            } icon: {
-                Image(systemName: icon)
-                    .font(.system(size: 10, weight: .bold))
-            }
-            .foregroundColor(.white.opacity(0.4))
-            
-            VStack(alignment: .leading, spacing: 15) {
-                content
-            }
-            .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: 20)
-                    .fill(.white.opacity(0.03))
+        SimulationHUDContainer(
+            title: "Water",
+            subtitle: isEditing ? "Move the water or drag a corner to resize" : "2D PIC/FLIP · \(engine.settings.preset.rawValue)",
+            accentColor: .cyan,
+            statusItems: waterStatusItems,
+            isPaused: !isRunning,
+            showUI: $showUI,
+            isDrawerOpen: $isDrawerOpen,
+            onExit: { onExit?() }
+        ) {
+            MetalView(
+                engine: engine,
+                showUI: showUI,
+                isDrawerOpen: isDrawerOpen,
+                isEditing: isEditing,
+                onInteractionStart: hideDuringInteraction,
+                onInteractionEnd: revealAfterInteraction,
+                onDoubleTap: toggleControls
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 20)
-                    .stroke(.white.opacity(0.05), lineWidth: 0.5)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if isEditing {
+                    GeometryReader { proxy in
+                        WaterEditRegionOverlay(engine: engine, canvasSize: proxy.size)
+                    }
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                #if os(iOS)
+                if showUI && isRunning {
+                    Text("\(Int(engine.framesPerSecond.rounded())) FPS")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 58)
+                        .padding(.trailing, 12)
+                        .allowsHitTesting(false)
+                }
+                #endif
+            }
+            .ignoresSafeArea()
+        } bottomContent: {
+            dock
+        } drawerContent: {
+            controls
+        }
+        .environment(\.colorScheme, .dark)
+        .onAppear { engine.isPaused = isEditing }
+        .onDisappear {
+            revealTask?.cancel()
+            engine.hideObstacle()
+            engine.isPaused = true
+        }
+        .simulatorShortcuts(
+            onExit: {
+                if isDrawerOpen { isDrawerOpen = false }
+                else { onExit?() }
+            },
+            onPlayPause: togglePlayback,
+            onReset: { loadScene(engine.resetSimulation) },
+            onToggleGravity: { engine.settings.useGravity.toggle() },
+            onSelectPreset: { index in
+                let presets = WaterPreset.allCases
+                if presets.indices.contains(index) { engine.applyPreset(presets[index]) }
+            }
+        )
+    }
+
+    private var waterStatusItems: [LabStatusItem] {
+        let grid = engine.uniforms.gridRes
+        return [
+            LabStatusItem(title: "View", value: engine.settings.renderMode.name),
+            LabStatusItem(title: "Particles", value: Int(engine.uniforms.numParticles).formatted()),
+            LabStatusItem(title: "Grid", value: "\(grid.x)×\(grid.y)"),
+            LabStatusItem(title: "Quality", value: engine.settings.qualityMode.title),
+            LabStatusItem(title: "Temp", value: String(format: "%.1f°C", engine.settings.temperature)),
+            LabStatusItem(title: "Zoom", value: String(format: "%.2f×", engine.settings.zoomLevel)),
+            LabStatusItem(title: "FPS", value: isRunning && engine.framesPerSecond > 0 ? String(format: "%.1f", engine.framesPerSecond) : "—")
+        ]
+    }
+
+    private var dock: some View {
+        HStack(spacing: 10) {
+            dockButton(
+                icon: isRunning ? "pause.fill" : "play.fill",
+                label: isRunning ? "Pause (Space)" : "Play (Space)",
+                color: isRunning ? .white : .green,
+                action: togglePlayback
             )
+            dockButton(icon: "arrow.counterclockwise", label: "Restart scene (R)") {
+                loadScene(engine.resetSimulation)
+            }
+            dockButton(
+                icon: "square.dashed",
+                label: isEditing ? "Finish editing (E)" : "Reset and edit spawn area (E)",
+                color: isEditing ? .cyan : .white,
+                action: toggleEditing
+            )
+            .keyboardShortcut("e", modifiers: [])
+
+            Divider().frame(height: 24)
+            WaterToolPicker(selection: $engine.settings.interactionMode)
+            Divider().frame(height: 24)
+
+            Button {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.85)) {
+                    isDrawerOpen.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 13, weight: .bold))
+                    #if os(macOS)
+                    Text("CONTROLS")
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(0.8)
+                    #endif
+                }
+                .foregroundStyle(.white)
+                .frame(height: 38)
+                .padding(.horizontal, 12)
+                .background(isDrawerOpen ? Color.cyan.opacity(0.25) : Color.white.opacity(0.08), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.5))
+            }
+            .buttonStyle(HUDSpringButtonStyle())
+            .accessibilityLabel("Water controls")
         }
     }
-}
 
-struct PresetButton: View {
-    let title: String
-    let icon: String
-    let action: () -> Void
-    
-    var body: some View {
+    private func dockButton(icon: String, label: String, color: Color = .white, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .bold))
-                Text(title)
-                    .font(.system(size: 9, weight: .black))
-                    .tracking(1)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 60)
-            .background(.white.opacity(0.05))
-            .foregroundColor(.white)
-            .clipShape(RoundedRectangle(cornerRadius: 15))
-            .overlay(
-                RoundedRectangle(cornerRadius: 15)
-                    .stroke(.white.opacity(0.1), lineWidth: 0.5)
-            )
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .bold))
+                .frame(width: 38, height: 38)
+                .foregroundStyle(color)
+                .background(color.opacity(color == .white ? 0.08 : 0.20), in: Circle())
+                .overlay(Circle().stroke(color.opacity(0.18), lineWidth: 0.5))
+                .contentShape(Circle())
         }
-        .buttonStyle(SpringScaleButtonStyle())
+        .buttonStyle(HUDSpringButtonStyle())
+        .accessibilityLabel(label)
+        .help(label)
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HUDControlSection(title: "Scene", icon: "water.waves") {
+                HStack(spacing: 8) {
+                    CommandTile(title: "Pool", icon: "water.waves") { loadScene(engine.resetToHexagonalPool) }
+                    CommandTile(title: "Dam break", icon: "square.split.2x1.fill") { loadScene(engine.resetToDamBreak) }
+                }
+                HStack(spacing: 8) {
+                    CommandTile(title: "Splash", icon: "drop.fill") { loadScene(engine.resetToCenterSplash) }
+                    CommandTile(title: "Random", icon: "dice.fill") { loadScene(engine.resetToRandom) }
+                }
+                particleControl
+            }
+
+            HUDControlSection(title: "Water", icon: "drop.fill") {
+                WaterPresetStrip(selectedPreset: engine.settings.preset, onSelect: engine.applyPreset)
+                HUDSliderItem(label: "Time scale", icon: "clock.fill", value: $engine.settings.timeScale, range: 0...2, format: "%.2f×", accentColor: .cyan)
+                HUDSliderItem(label: "Temperature", icon: "thermometer.medium", value: $engine.settings.temperature, range: -30...110, format: "%.1f°C", accentColor: .cyan)
+                if let tool = waterInteractionOptions.first(where: { $0.id == engine.settings.interactionMode }),
+                   [1, 2, 4, 5].contains(tool.id) {
+                    HUDSliderItem(label: "\(tool.title) strength", icon: tool.icon, value: $engine.settings.interactionStrength, range: 0.1...3, accentColor: tool.color)
+                }
+                HStack(spacing: 8) {
+                    CommandTile(title: "Reset zoom", icon: "viewfinder", action: engine.resetViewport)
+                        .keyboardShortcut("0", modifiers: [])
+                    CommandTile(title: "Shake", icon: "waveform.path.ecg", action: engine.applyShakeImpulse)
+                        .disabled(!isRunning)
+                        .opacity(isRunning ? 1 : 0.45)
+                }
+            }
+
+            HUDControlSection(title: "Display", icon: "eye.fill") {
+                RenderModeSwitcher(selectedMode: $engine.settings.renderMode)
+                if engine.settings.renderMode == .liquid {
+                    HUDSliderItem(label: "Refraction", icon: "aqi.medium", value: $engine.settings.refractStrength, range: 0...0.1, format: "%.3f", accentColor: .cyan)
+                    HUDSliderItem(label: "Surface glow", icon: "sun.max.fill", value: $engine.settings.sssIntensity, range: 0...2, accentColor: .cyan)
+                } else if engine.settings.renderMode == .pixels {
+                    HUDSliderItem(label: "Pixel size", icon: "square.grid.2x2", value: $engine.settings.pixelSize, range: 1...10, accentColor: .cyan)
+                }
+            }
+
+            HUDControlSection(title: "Physics", icon: "atom") {
+                HStack(spacing: 8) {
+                    HUDIconToggle(isOn: $engine.settings.useGravity, icon: "arrow.down", label: "Gravity", accentColor: .cyan)
+                        .onChange(of: engine.settings.useGravity) { _, enabled in
+                            if !enabled { engine.settings.useGyro = false }
+                        }
+                    #if os(macOS)
+                    HUDIconToggle(isOn: $engine.settings.useGyro, icon: "arrowkeys", label: "Arrow keys", accentColor: .cyan)
+                        .help("Use the arrow keys to steer gravity with the drawer closed")
+                    #else
+                    HUDIconToggle(isOn: $engine.settings.useGyro, icon: "iphone.gen3", label: "Tilt steer", accentColor: .cyan)
+                    #endif
+                    HUDIconToggle(isOn: $engine.settings.useHydrogenMod, icon: "hexagon.fill", label: "H-Bonding", accentColor: .cyan)
+                }
+                .onChange(of: engine.settings.useGyro) { _, enabled in
+                    if enabled { engine.settings.useGravity = true }
+                }
+                if engine.settings.useHydrogenMod {
+                    HUDSliderItem(label: "Bond strength", icon: "hexagon.fill", value: $engine.settings.hydrogenStrength, range: 0.2...1.8, accentColor: .cyan)
+                }
+                HUDSliderItem(label: "Volume expansion", icon: "arrow.up.left.and.arrow.down.right", value: $engine.settings.volumeExpansion, range: 1...4, format: "%.2f×", accentColor: .cyan)
+                HUDSliderItem(label: "Surface tension", icon: "app.dashed", value: $engine.settings.surfaceTension, range: 0...2, accentColor: .cyan)
+            }
+
+            HUDControlSection(title: "Solver quality", icon: "slider.horizontal.3") {
+                Picker("Solver quality", selection: Binding<ParticleLabQualityMode?>(
+                    get: { engine.automaticQualityEnabled ? nil : engine.settings.qualityMode },
+                    set: { mode in
+                        if let mode { engine.setQualityMode(mode) }
+                        else { engine.setAutomaticQuality() }
+                    }
+                )) {
+                    Text("Auto").tag(nil as ParticleLabQualityMode?)
+                    ForEach(ParticleLabQualityMode.allCases) { mode in
+                        Text(mode.title).tag(Optional(mode))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .tint(.cyan)
+                HStack(spacing: 8) {
+                    HUDIconToggle(isOn: $engine.settings.compensateDrift, icon: "arrow.left.and.right", label: "Correct drift", accentColor: .cyan)
+                        .help("Correct density drift in compressed water")
+                    HUDIconToggle(isOn: $engine.settings.separateParticles, icon: "circle.hexagongrid", label: "Separation", accentColor: .cyan)
+                        .help("Keep particles from overlapping")
+                    HUDIconToggle(isOn: $engine.settings.showGrid, icon: "grid", label: "Show grid", accentColor: .cyan)
+                }
+            }
+
+            #if os(macOS)
+            Text("Pinch or use the mouse wheel to zoom. Scroll or right-drag to pan. Double-click to hide or show controls.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            #endif
+            CommandTile(title: "Restore defaults", icon: "arrow.counterclockwise") {
+                spawnCount = Float(WaterSimulationEngine.defaultParticleCount)
+                loadScene(engine.resetSystem)
+            }
+        }
+    }
+
+    private var particleControl: some View {
+        let count = WaterSimulationEngine.particlePolicy.rounded(spawnCount)
+        return VStack(spacing: 6) {
+            HStack {
+                Label("Spawn particles", systemImage: "circle.hexagongrid.fill")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if count != engine.selectedParticleCount {
+                    Button("Restart to apply") { loadScene(engine.resetSimulation) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.cyan)
+                }
+                Text(count.formatted()).monospacedDigit()
+            }
+            .font(.system(size: 11, weight: .semibold))
+
+            // More travel at low counts while retaining the exact 1,000,000 endpoint.
+            Slider(
+                value: Binding(get: { sqrt(spawnCount) }, set: { spawnCount = $0 * $0 }),
+                in: sqrt(Float(ParticleCountPolicy.minimum))...sqrt(Float(engine.particleCountLimit))
+            )
+            .tint(.cyan)
+            .accessibilityLabel("Spawn particles")
+            .accessibilityValue(count.formatted())
+        }
+    }
+
+    private func togglePlayback() {
+        engine.hideObstacle()
+        let pause = isRunning
+        if !pause && engine.settings.timeScale == 0 { engine.settings.timeScale = 1 }
+        isEditing = false
+        engine.isPaused = pause
+    }
+
+    private func toggleEditing() {
+        if isEditing {
+            isEditing = false
+        } else {
+            engine.isPaused = true
+            engine.resetViewport()
+            loadScene(engine.resetSimulation)
+            isEditing = true
+            if controlsHidden { toggleControls() }
+        }
+    }
+
+    // A scene load is explicit. Pausing or resuming never respawns the water.
+    private func loadScene(_ load: () -> Void) {
+        spawnCount = Float(WaterSimulationEngine.particlePolicy.rounded(spawnCount))
+        engine.particleCountTarget = spawnCount
+        load()
+        isDrawerOpen = false
+    }
+
+    private func toggleControls() {
+        revealTask?.cancel()
+        controlsHidden.toggle()
+        withAnimation(.easeOut(duration: 0.2)) { showUI = !controlsHidden }
+    }
+
+    private func hideDuringInteraction() {
+        revealTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) { showUI = false }
+    }
+
+    private func revealAfterInteraction() {
+        revealTask?.cancel()
+        guard !controlsHidden else { return }
+        revealTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) { showUI = true }
+        }
     }
 }
 
-struct SpringScaleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
-            .animation(.spring(response: 0.3, dampingFraction: 0.6), value: configuration.isPressed)
-    }
-}
-
-struct IconToggle: View {
-    @Binding var isOn: Bool
+private struct WaterInteractionOption: Identifiable {
+    let id: Int
+    let title: String
     let icon: String
-    let label: String
-    
+    let color: Color
+}
+
+private let waterInteractionOptions = [
+    WaterInteractionOption(id: 0, title: "Obstacle", icon: "circle.fill", color: .orange),
+    WaterInteractionOption(id: 2, title: "Push", icon: "burst.fill", color: .yellow),
+    WaterInteractionOption(id: 3, title: "Pour", icon: "drop.fill", color: .cyan),
+    WaterInteractionOption(id: 1, title: "Swirl", icon: "tornado", color: .purple),
+    WaterInteractionOption(id: 4, title: "Freeze", icon: "snowflake", color: .mint),
+    WaterInteractionOption(id: 5, title: "Heat", icon: "flame.fill", color: .red)
+]
+
+private struct WaterToolPicker: View {
+    @Binding var selection: Int
+
     var body: some View {
-        Button(action: { withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { isOn.toggle() } }) {
-            VStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .bold))
-                Text(label)
-                    .font(.system(size: 8, weight: .black))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 5) {
+                ForEach(waterInteractionOptions) { option in
+                    let selected = selection == option.id
+                    Button { selection = option.id } label: {
+                        Image(systemName: option.icon)
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(width: 36, height: 36)
+                            .foregroundStyle(selected ? option.color : .white.opacity(0.62))
+                            .background(selected ? option.color.opacity(0.22) : .white.opacity(0.04), in: Circle())
+                            .overlay(Circle().stroke(selected ? option.color.opacity(0.5) : .white.opacity(0.08), lineWidth: 0.5))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(HUDSpringButtonStyle())
+                    .help(option.title)
+                    .accessibilityLabel(option.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 50)
-            .background(isOn ? Color.blue.opacity(0.3) : Color.white.opacity(0.05))
-            .foregroundColor(isOn ? .blue : .white.opacity(0.6))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(isOn ? Color.blue.opacity(0.5) : Color.white.opacity(0.1), lineWidth: 0.5)
-            )
+            .fixedSize()
+            Menu {
+                Picker("Tool", selection: $selection) {
+                    ForEach(waterInteractionOptions) { option in
+                        Label(option.title, systemImage: option.icon).tag(option.id)
+                    }
+                }
+            } label: {
+                if let tool = waterInteractionOptions.first(where: { $0.id == selection }) {
+                    Label(tool.title, systemImage: tool.icon)
+                        .font(.caption.bold())
+                        .foregroundStyle(tool.color)
+                        .lineLimit(1)
+                }
+            }
         }
-        .buttonStyle(SpringScaleButtonStyle())
     }
 }
 
+// MARK: - Render Mode Switcher Capsule Grid
 struct RenderModeSwitcher: View {
     @Binding var selectedMode: RenderMode
-    
+
     var body: some View {
         HStack(spacing: 8) {
             ForEach(RenderMode.allCases) { mode in
                 Button(action: {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                         selectedMode = mode
                     }
                 }) {
                     HStack(spacing: 6) {
                         Image(systemName: mode.icon)
-                            .font(.system(size: 12, weight: .bold))
-                        if selectedMode == mode {
-                            Text(mode.name.uppercased())
-                                .font(.system(size: 9, weight: .black))
-                                .tracking(1)
-                        }
+                            .font(.system(size: 11, weight: .bold))
+
+                        Text(mode.name.uppercased())
+                            .font(.system(size: 8, weight: .black))
+                            .tracking(0.8)
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 38)
-                    .background(selectedMode == mode ? Color.blue.opacity(0.3) : Color.white.opacity(0.05))
-                    .foregroundColor(selectedMode == mode ? .white : .white.opacity(0.4))
+                    .frame(height: 36)
+                    .background(selectedMode == mode ? Color.cyan.opacity(0.24) : Color.white.opacity(0.04))
+                    .foregroundColor(selectedMode == mode ? .white : .white.opacity(0.45))
                     .clipShape(Capsule())
                     .overlay(
                         Capsule()
-                            .stroke(selectedMode == mode ? Color.blue.opacity(0.5) : Color.white.opacity(0.05), lineWidth: 0.5)
+                            .stroke(selectedMode == mode ? Color.cyan.opacity(0.45) : Color.white.opacity(0.06), lineWidth: 0.5)
                     )
                 }
-                .buttonStyle(SpringScaleButtonStyle())
+                .buttonStyle(HUDSpringButtonStyle())
             }
         }
     }
 }
 
-struct SliderItem: View {
-    let label: String
-    let icon: String
-    @Binding var value: Float
-    let range: ClosedRange<Float>
-    
+// MARK: - Water Presets Strip Switcher
+struct WaterPresetStrip: View {
+    let selectedPreset: WaterPreset
+    let onSelect: (WaterPreset) -> Void
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label {
-                    Text(label.uppercased())
-                        .font(.system(size: 8, weight: .black))
+        HStack(spacing: 8) {
+            ForEach(WaterPreset.allCases) { preset in
+                Button(action: { onSelect(preset) }) {
+                    Text(preset.rawValue.uppercased())
+                        .font(.system(size: 9, weight: .black))
                         .tracking(1)
-                } icon: {
-                    Image(systemName: icon)
-                        .font(.system(size: 10))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(selectedPreset == preset ? Color.cyan.opacity(0.28) : Color.white.opacity(0.04))
+                        .foregroundStyle(selectedPreset == preset ? .white : .white.opacity(0.6))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(selectedPreset == preset ? Color.cyan.opacity(0.55) : Color.white.opacity(0.08), lineWidth: 0.5)
+                        )
                 }
-                .foregroundColor(.white.opacity(0.5))
-                
-                Spacer()
-                
-                Text(String(format: "%.2f", value))
-                    .font(.system(size: 8, weight: .bold).monospacedDigit())
-                    .foregroundColor(.white.opacity(0.3))
+                .buttonStyle(HUDSpringButtonStyle())
             }
-            
-            Slider(value: $value, in: range)
-                .accentColor(.blue)
         }
-        .padding(.vertical, 4)
     }
 }
 
+// MARK: - Subcomponent: Command Tile
+struct CommandTile: View {
+    let title: String
+    let icon: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .bold))
+                    .frame(width: 16)
+                Text(title.uppercased())
+                    .font(.system(size: 8, weight: .black))
+                    .tracking(0.8)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 38)
+            .padding(.horizontal, 10)
+            .background(Color.white.opacity(0.04))
+            .foregroundColor(.white)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(HUDSpringButtonStyle())
+    }
+}
 
 // Platform-Agnostic Visual Effect View
+#if os(macOS)
+typealias ViewRepresentable = NSViewRepresentable
+#elseif os(iOS)
+typealias ViewRepresentable = UIViewRepresentable
+#endif
+
 struct VisualEffectView: ViewRepresentable {
     #if os(macOS)
     let material: NSVisualEffectView.Material
-    #else
-    let material: UIBlurEffect.Style
-    #endif
-    
-    #if os(macOS)
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = material
@@ -448,20 +529,12 @@ struct VisualEffectView: ViewRepresentable {
         nsView.material = material
     }
     #else
+    let material: UIBlurEffect.Style
     func makeUIView(context: Context) -> UIVisualEffectView {
         UIVisualEffectView(effect: UIBlurEffect(style: material))
     }
     func updateUIView(_ uiView: UIVisualEffectView, context: Context) {}
     #endif
-}
-
-// Button Style Fix for Platform Parity
-struct ConditionalButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.7 : 1.0)
-            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
-    }
 }
 
 #if os(macOS)
@@ -474,156 +547,145 @@ extension UIBlurEffect.Style {
 }
 #endif
 
-extension WaterSimulationEngine {
+private enum WaterEditHandle: CaseIterable, Hashable {
+    case lowerLeft
+    case lowerRight
+    case upperLeft
+    case upperRight
 }
 
-struct SimulationContainer: View {
+private struct WaterEditRegionOverlay: View {
     @ObservedObject var engine: WaterSimulationEngine
-    @State private var canvasSize: CGSize = .zero
-    @State private var lastInteractionPos: CGPoint = .zero
-    @State private var baseZoom: Float = 1.0
-    @State private var showZoomHUD: Bool = false
-    @State private var hudTimer: Timer?
-    
-    var onInteractionStart: () -> Void
-    var onInteractionEnd: () -> Void
-    var onDoubleTap: () -> Void
-    
+    let canvasSize: CGSize
+
+    @State private var dragStartRegion: ParticleSpawnRegion2D?
+
     var body: some View {
-        MetalView(
-            engine: engine,
-            onInteractionStart: onInteractionStart,
-            onInteractionEnd: onInteractionEnd,
-            onDoubleTap: onDoubleTap,
-            showZoomHUD: { isShowing in
-                if isShowing {
-                    hudTimer?.invalidate()
-                    withAnimation { showZoomHUD = true }
-                } else {
-                    hudTimer?.invalidate()
-                    hudTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { _ in
-                        withAnimation { showZoomHUD = false }
-                    }
+        let region = engine.editableSpawnRegion
+        let rect = screenRect(for: region)
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.cyan.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.cyan.opacity(0.85), style: StrokeStyle(lineWidth: 1.2, dash: [6, 5]))
+                )
+                .frame(width: max(rect.width, 1), height: max(rect.height, 1))
+                .contentShape(Rectangle())
+                .gesture(dragGesture(handle: nil))
+                .position(x: rect.midX, y: rect.midY)
+
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                if rect.width > 110 {
+                    Text("Move water")
                 }
             }
-        )
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.45), in: Capsule())
+            .position(x: rect.midX, y: rect.midY)
+            .allowsHitTesting(false)
+
+            ForEach(WaterEditHandle.allCases, id: \.self) { handle in
+                handleView(for: handle, in: rect)
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
-        #if os(macOS)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        onInteractionStart()
-                        lastInteractionPos = value.location
-                        let width = Float(canvasSize.width)
-                        let height = Float(canvasSize.height)
-                        
-                        // Interaction Mapping must account for Zoom & Offset
-                        let ndcX = (Float(value.location.x) / width) * 2.0 - 1.0
-                        let ndcY = (1.0 - Float(value.location.y) / height) * 2.0 - 1.0
-                        
-                        let center = engine.uniforms.domainSize * 0.5
-                        let x = (ndcX * center.x) / engine.settings.zoomLevel + (center.x + engine.settings.zoomOffset.x)
-                        let y = (ndcY * center.y) / engine.settings.zoomLevel + (center.y + engine.settings.zoomOffset.y)
-                        
-                        // Only set obstacle if not panning (heuristic: if zoomed in, we might want to pan?)
-                        // For now, allow both, but refine mapping
-                        engine.setObstacle(x: x, y: y, reset: false)
-                    }
-                    .onEnded { _ in
-                        engine.hideObstacle()
-                        onInteractionEnd()
-                        baseZoom = engine.settings.zoomLevel
-                    }
-            )
-            .simultaneousGesture(
-                MagnificationGesture()
-                    .onChanged { value in
-                        let oldZoom = engine.settings.zoomLevel
-                        let newZoom = max(1.0, min(10.0, baseZoom * Float(value.magnitude)))
-                        
-                        // FOCAL POINT ZOOMING & PANNING
-                        let width = Float(canvasSize.width)
-                        let height = Float(canvasSize.height)
-                        let ndcX = (Float(lastInteractionPos.x) / width) * 2.0 - 1.0
-                        let ndcY = (1.0 - Float(lastInteractionPos.y) / height) * 2.0 - 1.0
-                        
-                        let center = engine.uniforms.domainSize * 0.5
-                        
-                        // Calculate where the cursor is in world space before any changes
-                        let worldX = (ndcX * center.x) / oldZoom + engine.uniforms.zoomOffset.x
-                        let worldY = (ndcY * center.y) / oldZoom + engine.uniforms.zoomOffset.y
-                        
-                        // Update Zoom
-                        engine.settings.zoomLevel = newZoom
-                        
-                        // Update Offset based on current interaction position (enables panning during pinch)
-                        let targetOffX = worldX - (ndcX * center.x) / newZoom
-                        let targetOffY = worldY - (ndcY * center.y) / newZoom
-                        
-                        // CLAMPING: Prevent empty space at edges
-                        let maxOffX = center.x * (1.0 - 1.0 / newZoom)
-                        let maxOffY = center.y * (1.0 - 1.0 / newZoom)
-                        
-                        engine.settings.zoomOffset.x = max(-maxOffX, min(maxOffX, targetOffX))
-                        engine.settings.zoomOffset.y = max(-maxOffY, min(maxOffY, targetOffY))
-                        
-                        // Show HUD
-                        showZoomHUD = true
-                        hudTimer?.invalidate()
-                        hudTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { _ in
-                            withAnimation { showZoomHUD = false }
-                        }
-                    }
-                    .onEnded { _ in
-                        baseZoom = engine.settings.zoomLevel
-                    }
-            )
-            #endif
-            #if os(macOS)
-            .simultaneousGesture(
-                TapGesture(count: 2)
-                    .onEnded {
-                        engine.settings.zoomLevel = 1.0
-                        engine.settings.zoomOffset = .zero
-                        baseZoom = 1.0
-                        onDoubleTap()
-                    }
-            )
-            #endif
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { canvasSize = geo.size }
-                        .onChange(of: geo.size) { _, newValue in canvasSize = newValue }
+        .coordinateSpace(name: "WaterSpawn")
+        .allowsHitTesting(canvasSize.width > 0 && canvasSize.height > 0)
+    }
+
+    private func dragGesture(handle: WaterEditHandle?) -> some Gesture {
+        DragGesture(minimumDistance: 1, coordinateSpace: .named("WaterSpawn"))
+            .onChanged { value in
+                if dragStartRegion == nil {
+                    dragStartRegion = engine.editableSpawnRegion
                 }
-            )
-            #if os(macOS)
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let location):
-                    lastInteractionPos = location
-                case .ended:
-                    break
+                guard let start = dragStartRegion else { return }
+                let delta = worldDelta(for: value.translation)
+                var minPoint = start.min
+                var maxPoint = start.max
+
+                switch handle {
+                case nil:
+                    // Stop the full box at a wall, preserving its size.
+                    let margin = max(engine.uniforms.particleRadius, 0.005)
+                    let movement = simd_clamp(delta, margin - start.min, engine.uniforms.domainSize - margin - start.max)
+                    minPoint += movement
+                    maxPoint += movement
+                case .lowerLeft:
+                    minPoint += delta
+                case .lowerRight:
+                    minPoint.y += delta.y
+                    maxPoint.x += delta.x
+                case .upperLeft:
+                    minPoint.x += delta.x
+                    maxPoint.y += delta.y
+                case .upperRight:
+                    maxPoint += delta
                 }
+
+                engine.setEditableRegion(min: minPoint, max: maxPoint)
             }
-            #endif
-            .overlay(alignment: .top) {
-                if showZoomHUD || engine.settings.zoomLevel > 1.01 {
-                    Text(String(format: "x%.2f", engine.settings.zoomLevel))
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(.ultraThinMaterial))
-                        .foregroundColor(.white)
-                        .padding(.top, 60)
-                        .opacity(showZoomHUD ? 1 : 0.6)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+            .onEnded { _ in
+                // Commit the preview once, even when editing a million particles.
+                let end = engine.editableSpawnRegion
+                if let start = dragStartRegion, start.min != end.min || start.max != end.max {
+                    engine.resetSimulation()
                 }
+                dragStartRegion = nil
             }
     }
-}
 
-#Preview {
-    WaterView()
+    private func handleView(for handle: WaterEditHandle, in rect: CGRect) -> some View {
+        Circle()
+            .fill(Color.cyan.opacity(0.95))
+            .frame(width: 18, height: 18)
+            .overlay(Circle().stroke(Color.white.opacity(0.8), lineWidth: 1))
+            .shadow(color: Color.cyan.opacity(0.35), radius: 8, x: 0, y: 0)
+            .frame(width: 32, height: 32)
+            .contentShape(Rectangle())
+            .gesture(dragGesture(handle: handle))
+            .position(handlePosition(handle, in: rect))
+    }
+
+    private func screenRect(for region: ParticleSpawnRegion2D) -> CGRect {
+        let lowerLeft = worldToScreen(region.min)
+        let upperRight = worldToScreen(region.max)
+        return CGRect(
+            x: min(lowerLeft.x, upperRight.x),
+            y: min(lowerLeft.y, upperRight.y),
+            width: abs(upperRight.x - lowerLeft.x),
+            height: abs(upperRight.y - lowerLeft.y)
+        )
+    }
+
+    private func handlePosition(_ handle: WaterEditHandle, in rect: CGRect) -> CGPoint {
+        switch handle {
+        case .lowerLeft:
+            return CGPoint(x: rect.minX, y: rect.maxY)
+        case .lowerRight:
+            return CGPoint(x: rect.maxX, y: rect.maxY)
+        case .upperLeft:
+            return CGPoint(x: rect.minX, y: rect.minY)
+        case .upperRight:
+            return CGPoint(x: rect.maxX, y: rect.minY)
+        }
+    }
+
+    private func worldToScreen(_ point: SIMD2<Float>) -> CGPoint {
+        let unit = engine.waterViewport.unitPoint(point)
+        return CGPoint(x: CGFloat(unit.x) * canvasSize.width, y: CGFloat(unit.y) * canvasSize.height)
+    }
+
+    private func worldDelta(for translation: CGSize) -> SIMD2<Float> {
+        guard canvasSize.width > 0 && canvasSize.height > 0 else { return .zero }
+        return engine.waterViewport.worldDelta(SIMD2(
+            Float(translation.width / canvasSize.width), Float(translation.height / canvasSize.height)
+        ))
+    }
 }

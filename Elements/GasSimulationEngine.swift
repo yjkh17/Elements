@@ -12,8 +12,10 @@ struct GasRenderUniforms {
     var obstacleRadius: Float       // 4 bytes (offset 40)
     var _pad3: Float = 0            // 4 bytes (offset 44)
     var gridRes: SIMD2<Float>       // 8 bytes (offset 48)
-    var _pad4: Float = 0            // 4 bytes (offset 56)
-    var _pad5: Float = 0            // 4 bytes (offset 60) - Total: 64 bytes
+    var smokeDensity: Float = 1.35
+    var pressureIntensity: Float = 0.45
+    var vorticityIntensity: Float = 0.35
+    var velocityIntensity: Float = 0.18
 }
 
 struct GasSimulationUniforms {
@@ -44,6 +46,7 @@ struct RenderingFlags: OptionSet {
     static let scientific = RenderingFlags(rawValue: 1 << 5)
     static let streamlines = RenderingFlags(rawValue: 1 << 6)
     static let vertical    = RenderingFlags(rawValue: 1 << 7) // Phase 55
+    static let darkVolume  = RenderingFlags(rawValue: 1 << 8)
 }
 
 enum GasScenario: String, CaseIterable {
@@ -70,12 +73,18 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     // Visualization Toggles (Bitmask)
     @Published var showSmoke = true
     @Published var showPressure = false
+    @Published var showVelocity = false
     @Published var showVorticity = false
     @Published var showStreamlines = false
-    @Published var overrelax: Bool = true { didSet { reset() } }
-    @Published var vorticityStrength: Float = 0.02 { didSet { reset() } }
-    @Published var buoyancyStrength: Float = 0.0 { didSet { reset() } }
+    @Published var darkVolumeRender = true
+    @Published var overrelax: Bool = true
+    @Published var vorticityStrength: Float = 0.18
+    @Published var buoyancyStrength: Float = 0.0
     @Published var windSpeed: Float = 5.0 // Phase 49
+    @Published var smokeDensity: Float = 1.35
+    @Published var pressureIntensity: Float = 0.45
+    @Published var vorticityIntensity: Float = 0.35
+    @Published var solverIterations: Float = 70
     
     // Metal Textures (Double Buffered where needed)
     var uTextureRead: MTLTexture!
@@ -124,9 +133,9 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     var initSmokePipeline: MTLComputePipelineState!
     
     override init() {
-        guard let device = MTLCreateSystemDefaultDevice() else { fatalError("Metal not supported") }
-        self.device = device
-        self.commandQueue = device.makeCommandQueue()!
+        let context = MetalContext.shared
+        self.device = context.device
+        self.commandQueue = context.commandQueue
         super.init()
         
         setupTextures()
@@ -191,7 +200,7 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     }
     
     func setupPipelines() {
-        guard let library = device.makeDefaultLibrary() else { return }
+        let library = MetalContext.shared.library
         
         func makeCompute(_ name: String) -> MTLComputePipelineState {
             guard let fn = library.makeFunction(name: name) else { fatalError("Kernel \(name) not found") }
@@ -247,7 +256,7 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     
     
     func reset() {
-        guard let library = device.makeDefaultLibrary() else { return }
+        let library = MetalContext.shared.library
         clearPipeline = try! device.makeComputePipelineState(function: library.makeFunction(name: "gas_clear")!)
         
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -345,14 +354,17 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         encoder.setFragmentTexture(pressureTextureRead, index: 2)
         encoder.setFragmentTexture(vorticityTexture, index: 3)
         encoder.setFragmentTexture(obstacleTexture, index: 4)
+        encoder.setFragmentTexture(vTextureRead, index: 5)
         
         // Pass Render Uniforms
         var flags = RenderingFlags()
         if showSmoke { flags.insert(.smoke) }
         if showPressure { flags.insert(.pressure) }
+        if showVelocity { flags.insert(.velocity) }
         if showVorticity { flags.insert(.vorticity) }
         if showStreamlines { flags.insert(.streamlines) }
         if isVertical { flags.insert(.vertical) } // Phase 55
+        if darkVolumeRender { flags.insert(.darkVolume) }
         
         var renderUniforms = GasRenderUniforms(
             flags: flags.rawValue,
@@ -362,10 +374,13 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
             obstacleRadius: mainObstacleRadius,
             _pad3: 0,
             gridRes: SIMD2<Float>(Float(gridRes.x), Float(gridRes.y)),
-            _pad4: 0, _pad5: 0
+            smokeDensity: smokeDensity,
+            pressureIntensity: pressureIntensity,
+            vorticityIntensity: vorticityIntensity,
+            velocityIntensity: 0.18
         )
-        encoder.setVertexBytes(&renderUniforms, length: MemoryLayout<GasRenderUniforms>.size, index: 0)
-        encoder.setFragmentBytes(&renderUniforms, length: MemoryLayout<GasRenderUniforms>.size, index: 0)
+        encoder.setVertexBytes(&renderUniforms, length: MemoryLayout<GasRenderUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&renderUniforms, length: MemoryLayout<GasRenderUniforms>.stride, index: 0)
         
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         
@@ -383,9 +398,11 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
             var flags = RenderingFlags()
             if showSmoke { flags.insert(.smoke) }
             if showPressure { flags.insert(.pressure) }
+            if showVelocity { flags.insert(.velocity) }
             if showVorticity { flags.insert(.vorticity) }
             if showStreamlines { flags.insert(.streamlines) }
             if isVertical { flags.insert(.vertical) }
+            if darkVolumeRender { flags.insert(.darkVolume) }
             
             var renderUniforms = GasRenderUniforms(
                 flags: flags.rawValue,
@@ -395,9 +412,12 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
                 obstacleRadius: mainObstacleRadius,
                 _pad3: 0,
                 gridRes: SIMD2<Float>(Float(gridRes.x), Float(gridRes.y)),
-                _pad4: 0, _pad5: 0
+                smokeDensity: smokeDensity,
+                pressureIntensity: pressureIntensity,
+                vorticityIntensity: vorticityIntensity,
+                velocityIntensity: 0.18
             )
-            encoder.setVertexBytes(&renderUniforms, length: MemoryLayout<GasRenderUniforms>.size, index: 1)
+            encoder.setVertexBytes(&renderUniforms, length: MemoryLayout<GasRenderUniforms>.stride, index: 1)
             
             let numSeedsX = gridRes.x / 4
             let numSeedsY = gridRes.y / 4
@@ -469,7 +489,7 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
             dissipation: currentScenario == .paint ? 0.9999 : 1.0, // 1.0 matches HTML (frictionless wind tunnel)
             buoyancy: buoyancyStrength,
             vorticityStrength: vorticityStrength,
-            omega: (currentScenario == .windTunnel || currentScenario == .hiresTunnel) ? 1.9 : 1.0, 
+            omega: overrelax ? 1.9 : 1.0, 
             parity: 0,
             cp: cp,
             h: h_spacing,
@@ -508,6 +528,29 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         dispatch(drawObstaclePipeline, [obstacleTexture], [mainObstaclePos, mainObstacleRadius, solidVal], in: commandBuffer)
         
         // --- PHASE 1: INTEGRATE (Forces & Sources) ---
+        if currentScenario == .tank || currentScenario == .paint {
+            let sourcePoint = SIMD2<Float>(Float(gridRes.x) * 0.5, Float(gridRes.y) * 0.74)
+            let sourceRadius = max(8.0, Float(gridRes.y) * 0.055)
+            var setMode: Int32 = 1
+            dispatch(
+                splatPipeline,
+                [densityTextureRead, densityTextureWrite],
+                [sourcePoint, sourceRadius, SIMD4<Float>(0.0, 0.0, 0.0, 1.0), setMode],
+                in: commandBuffer
+            )
+            swap(&densityTextureRead, &densityTextureWrite)
+            
+            setMode = 0
+            let plumeVelocity = SIMD4<Float>(0.0, -2.4, 0.0, 0.0)
+            dispatch(
+                splatPipeline,
+                [vTextureRead, vTextureWrite],
+                [sourcePoint, sourceRadius * 1.35, plumeVelocity, setMode],
+                in: commandBuffer
+            )
+            swap(&vTextureRead, &vTextureWrite)
+        }
+        
         // Gravity/Buoyancy
         if currentScenario == .tank && abs(buoyancyStrength) > 0.001 {
             dispatch(buoyancyPipeline, [uTextureRead, vTextureRead, densityTextureRead, uTextureWrite, vTextureWrite], [simUniforms], in: commandBuffer)
@@ -532,9 +575,10 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         // Matches Ten Minute Physics Page 18-20
         // No longer clearing pressure every frame to improve temporal stability
         
-        // 1.9 is the "magic" over-relaxation factor from Page 20
-        simUniforms.omega = 1.9 
-        for i in 0..<80 {
+        // 1.9 is the classic over-relaxation factor from the reference solver.
+        simUniforms.omega = overrelax ? 1.9 : 1.0
+        let iterations = max(20, min(140, Int(solverIterations)))
+        for i in 0..<iterations {
             simUniforms.parity = Int32(i % 2)
             dispatch(gsSolvePipeline, [uTextureRead, vTextureRead, pressureTextureRead, obstacleTexture], [simUniforms], in: commandBuffer)
         }
@@ -589,8 +633,17 @@ class GasSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     }
     
     func moveMainObstacle(x: Float, y: Float) {
-        // Phase 50: Deferred Update
-        // Just store the position; the next step() will calculate velocity and update textures.
-        pendingObstaclePos = SIMD2<Float>(x, y)
+        // Defer the update until the next simulation step, but keep the obstacle
+        // inside the valid fluid domain so dragging cannot create invalid masks
+        // or explosive synthetic velocities at the grid boundary.
+        let radius = max(1.0, mainObstacleRadius)
+        let minX = radius + 1.0
+        let maxX = max(minX, Float(gridRes.x) - radius - 1.0)
+        let minY = radius + 1.0
+        let maxY = max(minY, Float(gridRes.y) - radius - 1.0)
+        pendingObstaclePos = SIMD2<Float>(
+            min(max(x, minX), maxX),
+            min(max(y, minY), maxY)
+        )
     }
 }

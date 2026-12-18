@@ -5,69 +5,69 @@ import MetalKit
 import CoreMotion
 #endif
 
+// GPU layouts shared with Shaders.metal. Seed and foam move with each particle.
 struct Particle {
     var position: SIMD2<Float>
-    var velocity: SIMD2<Float>
-    var color: UInt32  // RGBA8 packed
-    var next: Int32 = -1
-    var padding: Float = 0
+    var velocity: SIMD2<Float> = .zero
+    var heat: Float = 20
+    var foam: Float = 0
+    var padding: Float = 0 // phase: 0 liquid, 1 ice, 2 vapor
+    var seed: Float = 0
 }
 
 struct Uniforms {
-    var dt: Float
-    var _pad0: Float = 0 // Padding
-    var gravity: SIMD2<Float>
-    var flipRatio: Float
-    var numParticles: UInt32
-    var domainSize: SIMD2<Float>
-    var spacing: Float
-    var particleRadius: Float
-    var gridRes: SIMD2<UInt32>
-    var obstaclePos: SIMD2<Float>
-    var obstacleVel: SIMD2<Float>
-    var obstacleRadius: Float
-    var particleRestDensity: Float
-    var colorDiffusionCoeff: Float
-    var viewportSize: SIMD2<Float>
-    var showParticles: Int32
-    var showGrid: Int32
-    var compensateDrift: Int32
-    var separateParticles: Int32
-    var solverPass: Int32 // 0 for Red, 1 for Black (for RBGS solver)
-    var showLiquid: Int32 = 0
-    var interactionMode: Int32 = 0
-    var interactionStrength: Float = 1.0
-    var useGravity: Int32 = 1
-    var useGyro: Int32 = 0 // METAL-SIDE FIELD
-    var useHydrogenMod: Int32 = 0
-    var hydrogenStrength: Float = 1.0
+    var domainSize = SIMD2<Float>(4.5, 3)
+    var viewportSize = SIMD2<Float>(1200, 800)
+    var gravity = SIMD2<Float>(0, -9.81)
+    var obstaclePos = SIMD2<Float>(repeating: -100)
+    var obstacleVel = SIMD2<Float>.zero
+    var zoomOffset = SIMD2<Float>.zero
+    var gridRes = SIMD2<UInt32>.zero
+    var numParticles: UInt32 = 0
+    var binMask: UInt32 = 0
+    var dt: Float = 1 / 60
+    var time: Float = 0
+    var spacing: Float = 0.02
+    var particleRestDensity: Float = 5
+    var visualParticleRadius: Float = 0.006
+    var particleRadius: Float = 0.006
+    #if os(iOS)
+    var obstacleRadius: Float = 0.25
+    #else
+    var obstacleRadius: Float = 0.15
+    #endif
+    var interactionStrength: Float = 1
+    var temperature: Float = 20
+    var surfaceTension: Float = 0
+    var hydrogenStrength: Float = 1
+    var flipRatio: Float = 0.95
+    var zoomLevel: Float = 1
     var refractStrength: Float = 0.05
     var sssIntensity: Float = 0.8
-    var showObstacle: Int32 = 1 // New flag to hide red ball
-    var expansionFactor: Float = 1.0 // 1.0 to 4.0
-    var renderMode: Int32 = 0 // 0: particles, 1: liquid, 2: pixels
-    var pixelSize: Float = 2.0 // NEW: Pixel size control
-    var surfaceTension: Float = 0.0 // NEW: Physical Cohesion
-    var zoomLevel: Float = 1.0 // NEW: Pinch to zoom
-    var zoomOffset: SIMD2<Float> = SIMD2<Float>(0, 0) // NEW: Pan/Zoom offset
-    var timeScale: Float = 1.0 // NEW: Time speed control
-    var time: Float = 0
+    var pixelSize: Float = 2
+    var interactionMode: Int32 = 0
+    var renderMode: Int32 = 0
+    var showGrid: Int32 = 0
+    var compensateDrift: Int32 = 1
+    var separateParticles: Int32 = 1
+    var useHydrogenMod: Int32 = 0
+    var warmStart: Float = 0
+    var surfaceScale: Float = 1
 }
-
 enum RenderMode: Int, CaseIterable, Identifiable {
     case defaultView = 0
     case liquid = 1
     case pixels = 2
-    
+
     var id: Int { self.rawValue }
     var name: String {
         switch self {
-        case .defaultView: return "DEFAULT"
+        case .defaultView: return "PARTICLES"
         case .liquid: return "LIQUID"
         case .pixels: return "PIXELS"
         }
     }
-    
+
     var icon: String {
         switch self {
         case .defaultView: return "circle.grid.3x3.fill"
@@ -77,11 +77,24 @@ enum RenderMode: Int, CaseIterable, Identifiable {
     }
 }
 
-// Phase 4: UI-Specific state that needs @Published behavior
+enum WaterPreset: String, CaseIterable, Identifiable {
+    case calm = "Calm"
+    case dynamic = "Dynamic"
+    case crystal = "Crystal"
+
+    var id: String { rawValue }
+}
+
+
 struct SettingsState: Equatable {
+    var preset: WaterPreset = .dynamic
+    #if os(macOS)
     var renderMode: RenderMode = .liquid
-    var pixelSize: Float = 2.0 // NEW: Pixel size control
-    var surfaceTension: Float = 0.0 // NEW: Physical Cohesion
+    #else
+    var renderMode: RenderMode = .defaultView
+    #endif
+    var pixelSize: Float = 2.0
+    var surfaceTension: Float = 0.0
     var showGrid: Bool = false
     var useGravity: Bool = true
     var useGyro: Bool = false // Tilt-to-Steer
@@ -94,9 +107,11 @@ struct SettingsState: Equatable {
     var separateParticles: Bool = true
     var volumeExpansion: Float = 1.0 // 1.0 is default, up to 4.0
     var interactionStrength: Float = 1.0 // Force/Vortex Multiplier
-    var timeScale: Float = 1.0 // NEW: Time speed control
-    var zoomLevel: Float = 1.0 // NEW: Pinch to zoom
+    var timeScale: Float = 1.0
+    var zoomLevel: Float = 1.0
     var zoomOffset: SIMD2<Float> = SIMD2<Float>(0, 0)
+    var temperature: Float = 20.0
+    var qualityMode: ParticleLabQualityMode = .balanced
 }
 
 struct EmitUniforms {
@@ -106,750 +121,494 @@ struct EmitUniforms {
     var time: Float
 }
 
-struct GridCell {
-    var u: Float = 0
-    var v: Float = 0
-    var weightU: Float = 0
-    var weightV: Float = 0
-    var prevU: Float = 0
-    var prevV: Float = 0
-    var density: Float = 0
-    var type: Int32 = 1 // 0: fluid, 1: air, 2: solid
-    var s: Float = 1
-    var firstParticle: Int32 = -1
+private struct WaterPipelines {
+    let clear, scatter, forces, divergence, relax, restrict, prolong, project: MTLComputePipelineState
+    let advect, separate, emit, shake, resize: MTLComputePipelineState
+    let surface, composite, points, brush: MTLRenderPipelineState
+
+    init(_ context: MetalContext) {
+        func compute(_ name: String) -> MTLComputePipelineState {
+            try! context.device.makeComputePipelineState(function: context.library.makeFunction(name: name)!)
+        }
+        clear = compute("waterClear")
+        scatter = compute("waterScatter")
+        forces = compute("waterForces")
+        divergence = compute("waterDivergence")
+        relax = compute("waterRelax")
+        restrict = compute("waterRestrict")
+        prolong = compute("waterProlong")
+        project = compute("waterProject")
+        advect = compute("waterAdvect")
+        separate = compute("waterSeparate")
+        emit = compute("emitParticles")
+        shake = compute("shakeParticles")
+        resize = compute("waterResize")
+
+        func render(_ vertex: String, _ fragment: String, additive: Bool = false) -> MTLRenderPipelineState {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = context.library.makeFunction(name: vertex)
+            descriptor.fragmentFunction = context.library.makeFunction(name: fragment)
+            let color = descriptor.colorAttachments[0]!
+            color.pixelFormat = additive ? .rgba16Float : .bgra8Unorm
+            color.isBlendingEnabled = additive || fragment != "waterComposite"
+            color.sourceRGBBlendFactor = additive ? .one : .sourceAlpha
+            color.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+            color.sourceAlphaBlendFactor = .one
+            color.destinationAlphaBlendFactor = additive ? .one : .oneMinusSourceAlpha
+            return try! context.device.makeRenderPipelineState(descriptor: descriptor)
+        }
+        surface = render("waterSplatVertex", "waterSplatFragment", additive: true)
+        composite = render("waterScreenVertex", "waterComposite")
+        points = render("waterPointVertex", "waterPointFragment")
+        brush = render("waterBrushVertex", "waterBrushFragment")
+    }
 }
 
-class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
+private struct PressureLevel {
+    let size: SIMD2<UInt32>
+    let equations, pressure: MTLBuffer
+    var count: Int { Int(size.x * size.y) }
+    var paddedCount: Int { Int((size.x + 2) * (size.y + 2)) }
+
+    init(device: MTLDevice, size: SIMD2<UInt32>) {
+        self.size = size
+        let cells = Int((size.x + 2) * (size.y + 2))
+        equations = device.makeBuffer(length: cells * 16, options: .storageModePrivate)!
+        pressure = device.makeBuffer(length: cells * 4, options: .storageModePrivate)!
+    }
+}
+
+final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
+    static let particlePolicy = ParticleCountPolicy(defaultCount: 40_000)
+    static let descriptor = ParticleLabDescriptor(dimension: .twoD, particlePolicy: particlePolicy)
+    static let defaultParticleCount = particlePolicy.defaultCount
+    static let maxParticleCount = particlePolicy.maximumCount
+
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
-    
-    var particleBuffer: MTLBuffer?
-    var gridBuffer: MTLBuffer?
-    var densityBuffer: MTLBuffer?
-    var uniformBuffer: MTLBuffer?
-    
-    let clearGridPipeline: MTLComputePipelineState
-    let buildNeighborGridPipeline: MTLComputePipelineState
-    let updateParticleDensityPipeline: MTLComputePipelineState
-    let finalizeDensityPipeline: MTLComputePipelineState
-    let pushParticlesApartPipeline: MTLComputePipelineState
-    let solvePressurePipeline: MTLComputePipelineState
-    
-    // CoreMotion Manager
+    private let gpu: WaterPipelines
+    private(set) var particleBuffer: MTLBuffer?
+    private var neighbors, heads, grid, faces: MTLBuffer?
+    private var levels = [PressureLevel]()
+    private var surfaceTexture: MTLTexture?
+    private var previousStep: Float = 0
+    private var expansion: Float = 1
+    private var emissionRemainder: Float = 0
+    private var previousBrush: SIMD2<Float>?
+    private var contact: SIMD2<Float>?
+    private var randomSeed: UInt64?
+    private var lastPerformanceUpdate = CACurrentMediaTime()
+    private var performanceFrameCount = 0
+    private var pausedFrameSettings: SettingsState?
+    private var hasDrawableSize = false
     #if os(iOS)
-    let motionManager = CMMotionManager()
+    private let motionManager = CMMotionManager()
     #endif
-    
-    // Phase 8: Fused Kernels (DEPRECATED - Reverting)
-    let integrateParticlesPipeline: MTLComputePipelineState
-    let particlesToGridPipeline: MTLComputePipelineState
-    let gridToParticlesPipeline: MTLComputePipelineState
-    let updateParticleColorsPipeline: MTLComputePipelineState
-    
-    let particleRenderPipeline: MTLRenderPipelineState
-    let countActiveParticlesPipeline: MTLComputePipelineState
-    let sumFluidDensityPipeline: MTLComputePipelineState
-    let renderPipelineState: MTLRenderPipelineState
-    let obstacleRenderPipelineState: MTLRenderPipelineState
-    let gridRenderPipelineState: MTLRenderPipelineState
-    let liquidRenderPipelineState: MTLRenderPipelineState
-    let pixelRenderPipelineState: MTLRenderPipelineState
-    let emitParticlesPipeline: MTLComputePipelineState
-    let shakeParticlesPipeline: MTLComputePipelineState
-    
-    var diagnosticCountBuffer: MTLBuffer?
-    var calibrationBuffer: MTLBuffer?
-    private var obstacleVertexBuffer: MTLBuffer?
-    private var lastObsPos: SIMD2<Float> = .zero
-    var frameCount: Int = 0
-    
-    // Phase 28: Refraction Background
-    private var backgroundTexture: MTLTexture?
-    
-    // Phase 4: Separate UI and high-frequency state
-    var uniforms: Uniforms
+    var uniforms = Uniforms()
     @Published var settings = SettingsState()
-    
-    @Published var subSteps: Int = 1
-    @Published var isPaused: Bool = false
-    let maxParticles: Int = 40000 // 40k (User Requested Limit)
-    private var isTouching: Bool = false
-    private var lastTouchPos: SIMD2<Float> = .zero
-    
+    @Published var macOSKeyGravity = SIMD2<Float>(0, -9.8)
+    @Published var particleCountTarget = Float(defaultParticleCount)
+    @Published private(set) var framesPerSecond: Double = 0
+    @Published private(set) var automaticQualityEnabled = true
+    @Published var isPaused = false
+    @Published private(set) var editRegionMin = SIMD2<Float>.zero
+    @Published private(set) var editRegionMax = SIMD2<Float>.zero
+    private(set) var subSteps = 1
+    var particleCountLimit: Int { Self.maxParticleCount }
+    var selectedParticleCount: Int { Self.particlePolicy.rounded(particleCountTarget) }
+    var selectedParticleDensity: Float {
+        Float(selectedParticleCount) / max(uniforms.domainSize.x * uniforms.domainSize.y, 0.001)
+    }
+
     override init() {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            fatalError("Metal is not supported")
-        }
-        self.device = device
-        self.commandQueue = device.makeCommandQueue()!
-        
-        guard let library = device.makeDefaultLibrary() else {
-            fatalError("Metal Shaders not found. Ensure Shaders.metal is in the app target.")
-        }
-        
-        func makePipe(_ name: String) -> MTLComputePipelineState {
-            guard let fn = library.makeFunction(name: name) else { fatalError("Kernel not found: \(name)") }
-            return try! device.makeComputePipelineState(function: fn)
-        }
-        
-        self.clearGridPipeline = makePipe("clearGrid")
-        self.buildNeighborGridPipeline = makePipe("buildNeighborGrid")
-        self.updateParticleDensityPipeline = makePipe("updateParticleDensity")
-        self.finalizeDensityPipeline = makePipe("finalizeDensity")
-        self.pushParticlesApartPipeline = makePipe("pushParticlesApart")
-        self.solvePressurePipeline = makePipe("solvePressure")
-        
-        // Restoration
-        self.integrateParticlesPipeline = makePipe("integrateParticles")
-        self.particlesToGridPipeline = makePipe("particlesToGrid")
-        self.gridToParticlesPipeline = makePipe("gridToParticles")
-        self.updateParticleColorsPipeline = makePipe("updateParticleColors")
-        
-        self.countActiveParticlesPipeline = makePipe("countActiveParticles")
-        self.sumFluidDensityPipeline = makePipe("sumFluidDensity")
-        self.shakeParticlesPipeline = makePipe("shakeParticles")
-        
-        let vertexFunc = library.makeFunction(name: "particleVertex")!
-        let fragmentFunc = library.makeFunction(name: "particleFragment")!
-        
-        let renderDesc = MTLRenderPipelineDescriptor()
-        renderDesc.vertexFunction = vertexFunc
-        renderDesc.fragmentFunction = fragmentFunc
-        renderDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        renderDesc.colorAttachments[0].isBlendingEnabled = true
-        renderDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        renderDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        self.particleRenderPipeline = try! device.makeRenderPipelineState(descriptor: renderDesc) // Renamed from renderPipelineState
-        self.renderPipelineState = self.particleRenderPipeline // Assign to original renderPipelineState for compatibility
-        
-        let obstacleVertexFunc = library.makeFunction(name: "obstacleVertex")!
-        let obstacleFragmentFunc = library.makeFunction(name: "obstacleFragment")!
-        let obstacleDesc = MTLRenderPipelineDescriptor()
-        obstacleDesc.vertexFunction = obstacleVertexFunc
-        obstacleDesc.fragmentFunction = obstacleFragmentFunc
-        obstacleDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        obstacleDesc.colorAttachments[0].isBlendingEnabled = true
-        obstacleDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        obstacleDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        
-        let vertexDescriptor = MTLVertexDescriptor()
-        vertexDescriptor.attributes[0].format = .float2
-        vertexDescriptor.attributes[0].offset = 0
-        vertexDescriptor.attributes[0].bufferIndex = 0
-        vertexDescriptor.layouts[0].stride = MemoryLayout<SIMD2<Float>>.stride
-        obstacleDesc.vertexDescriptor = vertexDescriptor
-        
-        self.obstacleRenderPipelineState = try! device.makeRenderPipelineState(descriptor: obstacleDesc)
-        
-        // Grid Render Pipeline
-        let gridDesc = MTLRenderPipelineDescriptor()
-        gridDesc.vertexFunction = library.makeFunction(name: "gridVertex")
-        gridDesc.fragmentFunction = library.makeFunction(name: "gridFragment")
-        gridDesc.colorAttachments[0].pixelFormat = MTLPixelFormat.bgra8Unorm
-        self.gridRenderPipelineState = try! device.makeRenderPipelineState(descriptor: gridDesc)
-        
-        let liquidDesc = MTLRenderPipelineDescriptor()
-        liquidDesc.vertexFunction = library.makeFunction(name: "liquidVertex")
-        liquidDesc.fragmentFunction = library.makeFunction(name: "liquidFragment")
-        liquidDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        liquidDesc.colorAttachments[0].isBlendingEnabled = true
-        liquidDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        liquidDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        do {
-            liquidRenderPipelineState = try device.makeRenderPipelineState(descriptor: liquidDesc)
-            
-            let pixelDesc = MTLRenderPipelineDescriptor()
-            pixelDesc.vertexFunction = library.makeFunction(name: "liquidVertex")
-            pixelDesc.fragmentFunction = library.makeFunction(name: "pixelFragment")
-            pixelDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pixelDesc.colorAttachments[0].isBlendingEnabled = true
-            pixelDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            pixelDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            pixelRenderPipelineState = try device.makeRenderPipelineState(descriptor: pixelDesc)
-            
-            let emitFunction = library.makeFunction(name: "emitParticles")!
-            emitParticlesPipeline = try device.makeComputePipelineState(function: emitFunction)
-        } catch {
-            fatalError("Failed to create visual pipelines: \(error)")
-        }
-        
-        #if os(iOS)
-        let defaultObstacleRadius: Float = 0.25 // Larger for finger
-        let defaultShowObstacle: Int32 = 0 // Hide red ball
-        #else
-        let defaultObstacleRadius: Float = 0.15 // Original for mouse
-        let defaultShowObstacle: Int32 = 1 // Show red ball
-        #endif
-
-        self.uniforms = Uniforms(
-            dt: 1.0 / 60.0,
-            _pad0: 0,
-            gravity: SIMD2<Float>(0, -9.81), // Default Gravity Vector
-            flipRatio: 0.9, // Restored Phase 7 energetic behavior
-            numParticles: 40000,
-            domainSize: SIMD2<Float>(4.5, 3.0),
-            spacing: 0.02,
-            particleRadius: 0.006, // Phase 7 baseline
-            gridRes: SIMD2<UInt32>(225, 150),
-            obstaclePos: SIMD2<Float>(-100, -100), // Hidden at start
-            obstacleVel: SIMD2<Float>(0, 0),
-            obstacleRadius: defaultObstacleRadius,
-            particleRestDensity: 16.0, // Solid volume packing
-            colorDiffusionCoeff: 0.002,
-            viewportSize: SIMD2<Float>(1200, 800),
-            showParticles: 1,
-            showGrid: 0,
-            compensateDrift: 1,
-            separateParticles: 1,
-            solverPass: 0,
-            showLiquid: 0,
-            interactionMode: 0,
-            interactionStrength: 1.0,
-            useGravity: 1,
-            useGyro: 0,
-            useHydrogenMod: 0,
-            hydrogenStrength: 1.0,
-            refractStrength: 0.05,
-            sssIntensity: 0.8,
-            showObstacle: defaultShowObstacle,
-            expansionFactor: 1.0,
-            renderMode: 1, // Liquid default
-            pixelSize: 2.0,
-            surfaceTension: 0.0,
-            zoomLevel: 1.0,
-            zoomOffset: SIMD2<Float>(0, 0),
-            timeScale: 1.0,
-            time: 0
-        )
-        
+        let context = MetalContext.shared
+        device = context.device
+        commandQueue = context.commandQueue
+        gpu = WaterPipelines(context)
         super.init()
-        syncSettings() // Initial sync
-        setupBuffers()
-        diagnosticCountBuffer = device.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared)
-        calibrationBuffer = device.makeBuffer(length: MemoryLayout<UInt32>.stride * 2, options: .storageModeShared)
-        uniformBuffer = device.makeBuffer(length: MemoryLayout<Uniforms>.stride, options: .storageModeShared)
-
-        // Start Motion Updates
+        applyPreset(settings.preset)
+        resetToHexagonalPool()
         #if os(iOS)
         if motionManager.isAccelerometerAvailable {
-            motionManager.accelerometerUpdateInterval = 1.0 / 60.0
+            motionManager.accelerometerUpdateInterval = 1 / 60
             motionManager.startAccelerometerUpdates()
         }
         #endif
     }
-    
-    
-    func setupBuffers() {
-        // Hexagonal Pool for perfectly organized crystalline behavior
-        resetToHexagonalPool()
-        
-        let numCells = Int(uniforms.gridRes.x * uniforms.gridRes.y)
-        gridBuffer = device.makeBuffer(length: MemoryLayout<GridCell>.stride * numCells, options: .storageModePrivate)
-        densityBuffer = device.makeBuffer(length: MemoryLayout<Float>.stride * numCells, options: .storageModePrivate)
-        
-        // Setup Obstacle Disk (Circle using Triangles)
-        var circleVertices = [SIMD2<Float>]()
-        let segments = 32
-        for i in 0..<segments {
-            let a1 = Float(i) * 2.0 * .pi / Float(segments)
-            let a2 = Float(i + 1) * 2.0 * .pi / Float(segments)
-            
-            circleVertices.append(SIMD2<Float>(0, 0)) // Center
-            circleVertices.append(SIMD2<Float>(cos(a1), sin(a1)))
-            circleVertices.append(SIMD2<Float>(cos(a2), sin(a2)))
+
+    // MARK: - Grid and particle storage
+
+    // A grid cell normally holds about five particles. The cap also covers a
+    // million particles placed in the smallest draggable box, on a Retina display.
+    private func configureGrid() {
+        let d = uniforms.domainSize
+        #if os(macOS)
+        let budget: Float = 560_000
+        #else
+        let budget: Float = 320_000
+        #endif
+        let h = max(uniforms.visualParticleRadius / 0.46 * 2.15, sqrt(d.x * d.y / budget))
+        let size = SIMD2<UInt32>(max(8, UInt32((d.x / h).rounded())), max(8, UInt32((d.y / h).rounded())))
+        uniforms.spacing = sqrt(d.x * d.y / Float(size.x * size.y))
+        previousStep = 0
+        guard uniforms.gridRes != size else { return }
+        uniforms.gridRes = size
+        var levelSize = size
+        levels.removeAll(keepingCapacity: true)
+        while true {
+            levels.append(PressureLevel(device: device, size: levelSize))
+            if min(levelSize.x, levelSize.y) <= 12 { break }
+            levelSize = (levelSize &+ 1) / 2
         }
-        obstacleVertexBuffer = device.makeBuffer(bytes: circleVertices, length: MemoryLayout<SIMD2<Float>>.stride * circleVertices.count, options: .storageModeShared)
+        let count = levels[0].paddedCount
+        grid = device.makeBuffer(length: count * 24, options: .storageModePrivate)
+        faces = device.makeBuffer(length: count * 16, options: .storageModePrivate)
     }
 
-    func update(with commandBuffer: MTLCommandBuffer, currentUniforms: Uniforms) {
-        // Phase 4: Sync settings once per frame start if needed
-        syncSettings()
-        
-        // 1. Update Uniform Buffer (Once per sub-step)
-        if let uBuf = uniformBuffer {
-            var mutableUniforms = currentUniforms
-            uBuf.contents().copyMemory(from: &mutableUniforms, byteCount: MemoryLayout<Uniforms>.stride)
+    // Grow geometrically while pouring. Copies and simulation use the same
+    // queue, so there is no need to block the UI on a GPU fence at reset.
+    private func reserveParticles(_ count: Int, command: MTLCommandBuffer, preserving: Bool) {
+        let stride = MemoryLayout<Particle>.stride
+        if let particleBuffer, particleBuffer.length >= count * stride { return }
+        let powerOfTwo = 1 << (Int.bitWidth - (count - 1).leadingZeroBitCount)
+        let capacity = min(Self.maxParticleCount, powerOfTwo)
+        let newBuffer = device.makeBuffer(length: stride * capacity, options: .storageModePrivate)!
+        if preserving, let particleBuffer {
+            let copy = command.makeBlitCommandEncoder()!
+            copy.copy(from: particleBuffer, sourceOffset: 0, to: newBuffer, destinationOffset: 0,
+                      size: Int(uniforms.numParticles) * stride)
+            copy.endEncoding()
         }
-        
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        
-        // 2. Clear Grid
-        encoder.pushDebugGroup("Physics Pass")
-        encoder.setComputePipelineState(clearGridPipeline)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 0)
-        encoder.setBuffer(densityBuffer, offset: 0, index: 1)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 2)
-        
-        let numCells = Int(currentUniforms.gridRes.x * currentUniforms.gridRes.y)
-        var threadsPerGroup = clearGridPipeline.maxTotalThreadsPerThreadgroup
-        var groups = (numCells + threadsPerGroup - 1) / threadsPerGroup
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        // 3. Integrate Particles
-        encoder.setComputePipelineState(integrateParticlesPipeline)
-        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 1)
-        let numP = Int(currentUniforms.numParticles)
-        threadsPerGroup = integrateParticlesPipeline.maxTotalThreadsPerThreadgroup
-        groups = (numP + threadsPerGroup - 1) / threadsPerGroup
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        // 4. Build Neighbor Grid (Linked List)
-        encoder.setComputePipelineState(buildNeighborGridPipeline)
-        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 1)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 2)
-        threadsPerGroup = buildNeighborGridPipeline.maxTotalThreadsPerThreadgroup
-        groups = (numP + threadsPerGroup - 1) / threadsPerGroup
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        // 5. Particles to Grid
-        encoder.setComputePipelineState(particlesToGridPipeline)
-        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 1)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 2)
-        threadsPerGroup = particlesToGridPipeline.maxTotalThreadsPerThreadgroup
-        groups = (numP + threadsPerGroup - 1) / threadsPerGroup
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        // 6. Update Particle Density
-        encoder.setComputePipelineState(updateParticleDensityPipeline)
-        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 1)
-        encoder.setBuffer(densityBuffer, offset: 0, index: 2)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 3)
-        threadsPerGroup = updateParticleDensityPipeline.maxTotalThreadsPerThreadgroup
-        groups = (numP + threadsPerGroup - 1) / threadsPerGroup
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        // 7. Finalize Density
-        encoder.setComputePipelineState(finalizeDensityPipeline)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 0)
-        encoder.setBuffer(densityBuffer, offset: 0, index: 1)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 2)
-        threadsPerGroup = finalizeDensityPipeline.maxTotalThreadsPerThreadgroup
-        groups = (numCells + threadsPerGroup - 1) / threadsPerGroup
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        // 8. Push Particles Apart
-        if currentUniforms.separateParticles != 0 {
-            encoder.setComputePipelineState(pushParticlesApartPipeline)
-            encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-            encoder.setBuffer(gridBuffer, offset: 0, index: 1)
-            encoder.setBuffer(uniformBuffer, offset: 0, index: 2)
-            threadsPerGroup = pushParticlesApartPipeline.maxTotalThreadsPerThreadgroup
-            groups = (numP + threadsPerGroup - 1) / threadsPerGroup
-            for _ in 0..<3 { 
-                encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                            threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
+        particleBuffer = newBuffer
+        neighbors = device.makeBuffer(length: 16 * capacity, options: .storageModePrivate)
+        heads = device.makeBuffer(length: 4 * powerOfTwo, options: .storageModePrivate)
+        uniforms.binMask = UInt32(powerOfTwo - 1)
+    }
+
+    private func updateParticleBuffer(with particles: [Particle]) {
+        let command = commandQueue.makeCommandBuffer()!
+        reserveParticles(particles.count, command: command, preserving: false)
+        let bytes = particles.count * MemoryLayout<Particle>.stride
+        let staging = particles.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: bytes, options: .storageModeShared)! }
+        let blit = command.makeBlitCommandEncoder()!
+        blit.copy(from: staging, sourceOffset: 0, to: particleBuffer!, destinationOffset: 0, size: bytes)
+        blit.endEncoding()
+        command.commit()
+        pausedFrameSettings = nil
+        objectWillChange.send()
+    }
+
+    // MARK: - Multigrid pressure projection
+
+    private func solvePressure(_ encoder: MTLComputeCommandEncoder, level: Int = 0) {
+        let fine = levels[level]
+        var size = fine.size
+        let sweeps: Int
+        switch settings.qualityMode {
+        case .ultra: sweeps = 3
+        case .balanced: sweeps = 2
+        case .fast: sweeps = 1
+        }
+        func smooth(_ iterations: Int) {
+            encoder.setComputePipelineState(gpu.relax)
+            encoder.setBuffer(fine.equations, offset: 0, index: 1)
+            encoder.setBuffer(fine.pressure, offset: 0, index: 2)
+            let halfCount = Int((size.x + 1) / 2 * size.y)
+            for pass in 0..<(iterations * 2) {
+                var color = UInt32(pass & 1)
+                encoder.setBytes(&color, length: 4, index: 3)
+                encoder.dispatchLinear(count: halfCount, pipeline: gpu.relax)
             }
         }
-        
-        // 9. Solve Pressure (Iterative)
-        encoder.setComputePipelineState(solvePressurePipeline)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 0)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 1)
-        
-        let threadGroupSize = MTLSize(width: min(numCells, solvePressurePipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
-        let solverGroups = MTLSize(width: (numCells + threadGroupSize.width - 1) / threadGroupSize.width, height: 1, depth: 1)
-        
-        for _ in 0..<40 { 
-            var pass: Int32 = 0
-            encoder.setBytes(&pass, length: 4, index: 4) 
-            encoder.dispatchThreadgroups(solverGroups, threadsPerThreadgroup: threadGroupSize)
-            
-            pass = 1
-            encoder.setBytes(&pass, length: 4, index: 4)
-            encoder.dispatchThreadgroups(solverGroups, threadsPerThreadgroup: threadGroupSize)
+        encoder.setBytes(&size, length: 8, index: 0)
+        if level == levels.count - 1 {
+            smooth(6 + sweeps)
+            return
         }
-        
-        // 10. Finalize Velocity & Update Colors
-        encoder.setComputePipelineState(gridToParticlesPipeline)
-        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 1)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 2)
-        threadsPerGroup = gridToParticlesPipeline.maxTotalThreadsPerThreadgroup
-        groups = (numP + threadsPerGroup - 1) / threadsPerGroup
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        encoder.setComputePipelineState(updateParticleColorsPipeline)
-        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-        encoder.setBuffer(uniformBuffer, offset: 0, index: 1)
-        encoder.setBuffer(gridBuffer, offset: 0, index: 2)
-        encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                    threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-        
-        encoder.popDebugGroup()
+        smooth(sweeps)
+        let coarse = levels[level + 1]
+        encoder.setComputePipelineState(gpu.restrict)
+        encoder.setBuffer(coarse.equations, offset: 0, index: 3)
+        encoder.setBuffer(coarse.pressure, offset: 0, index: 4)
+        encoder.dispatchLinear(count: coarse.paddedCount, pipeline: gpu.restrict)
+        solvePressure(encoder, level: level + 1)
+        encoder.setComputePipelineState(gpu.prolong)
+        encoder.setBytes(&size, length: 8, index: 0)
+        encoder.setBuffer(fine.equations, offset: 0, index: 1)
+        encoder.setBuffer(fine.pressure, offset: 0, index: 2)
+        encoder.setBuffer(coarse.pressure, offset: 0, index: 3)
+        encoder.setBuffer(coarse.equations, offset: 0, index: 4)
+        encoder.dispatchLinear(count: fine.count, pipeline: gpu.prolong)
+        smooth(sweeps)
+    }
+
+    private func integrate(_ command: MTLCommandBuffer, step: inout Uniforms) {
+        guard let encoder = command.makeComputeCommandEncoder(),
+              let particles = particleBuffer, let grid, let faces, let heads, let neighbors else { return }
+        encoder.label = "Water • FLIP and pressure projection"
+        let level = levels[0]
+        let n = Int(step.numParticles)
+        func run(_ pipeline: MTLComputePipelineState, _ count: Int, _ buffers: MTLBuffer...) {
+            encoder.setComputePipelineState(pipeline)
+            for (index, buffer) in buffers.enumerated() {
+                encoder.setBuffer(buffer, offset: 0, index: index + 1)
+            }
+            encoder.dispatchLinear(count: count, pipeline: pipeline)
+        }
+        step.warmStart = previousStep == step.dt ? 0.8 : 0
+        previousStep = step.dt
+        encoder.setBytes(&step, length: MemoryLayout<Uniforms>.stride, index: 0)
+        run(gpu.clear, max(level.paddedCount, Int(step.binMask) + 1), grid, heads)
+        run(gpu.scatter, n, particles, grid)
+        run(gpu.forces, level.paddedCount, grid, faces)
+        run(gpu.divergence, level.paddedCount, grid, faces, level.equations, level.pressure)
+        solvePressure(encoder)
+        encoder.setBytes(&step, length: MemoryLayout<Uniforms>.stride, index: 0)
+        run(gpu.project, level.paddedCount, grid, faces, level.pressure)
+        run(gpu.advect, n, particles, faces, grid, heads, neighbors)
+        if step.separateParticles != 0 || step.surfaceTension > 0 || step.useHydrogenMod != 0 {
+            run(gpu.separate, n, particles, heads, neighbors)
+        }
         encoder.endEncoding()
     }
-    
+
+    // MARK: - Frame loop
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        let aspect = Float(size.width / size.height)
-        
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            
-            let newViewportSize = SIMD2<Float>(Float(size.width), Float(size.height))
-            
-            #if os(iOS)
-            // On iOS (usually portrait), we use a taller domain
-            let targetDomainY: Float = 5.0
-            let newDomainX = aspect * targetDomainY
-            let newDomainY = targetDomainY
-            #else
-            let newDomainX = aspect * 3.0
-            let newDomainY: Float = 3.0
-            #endif
-            
-            // Only update if something actually changed to avoid redundant UI re-renders
-            if self.uniforms.viewportSize != newViewportSize || self.uniforms.domainSize.x != newDomainX {
-                self.uniforms.viewportSize = newViewportSize
-                self.uniforms.domainSize.y = newDomainY
-                self.uniforms.domainSize.x = newDomainX
-                
-                // Update grid resolution to maintain constant spacing
-                let nx = UInt32(ceil(self.uniforms.domainSize.x / self.uniforms.spacing)) + 1
-                let ny = UInt32(ceil(self.uniforms.domainSize.y / self.uniforms.spacing)) + 1
-                
-                if nx != self.uniforms.gridRes.x || ny != self.uniforms.gridRes.y {
-                    self.uniforms.gridRes = SIMD2<UInt32>(nx, ny)
-                    let numCells = Int(nx * ny)
-                    self.gridBuffer = self.device.makeBuffer(length: MemoryLayout<GridCell>.stride * numCells, options: .storageModePrivate)
-                    self.densityBuffer = self.device.makeBuffer(length: MemoryLayout<Float>.stride * numCells, options: .storageModePrivate)
-                }
-                
-                // Phase 28: Allocate/Resize background texture
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: Int(size.width), height: Int(size.height), mipmapped: false)
-                desc.usage = [.renderTarget, .shaderRead]
-                desc.storageMode = .private
-                self.backgroundTexture = self.device.makeTexture(descriptor: desc)
-            }
-        }
-    }
-    
-    func draw(in view: MTKView) {
-        if isPaused { return }
-        
-        let originalDt = uniforms.dt
-        var subStepUniforms = uniforms
-        subStepUniforms.dt = originalDt / Float(subSteps)
-        
-        for _ in 0..<subSteps {
-            guard let commandBuffer = commandQueue.makeCommandBuffer() else { break }
-            autoreleasepool {
-                // Modified: Now passes the commandBuffer to emitWater for GPU dispatch
-                if isTouching && uniforms.interactionMode == 3 {
-                    emitWater(at: lastTouchPos, within: commandBuffer)
-                }
-                
-                update(with: commandBuffer, currentUniforms: subStepUniforms)
-                commandBuffer.commit()
-            }
-        }
-        
-        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
-        var renderUniforms = uniforms
-        
-        // --- PHASE 28: Offscreen Background Pass ---
-        if uniforms.showLiquid != 0, let bgTex = backgroundTexture {
-            let bgDesc = MTLRenderPassDescriptor()
-            bgDesc.colorAttachments[0].texture = bgTex
-            bgDesc.colorAttachments[0].loadAction = .clear
-            bgDesc.colorAttachments[0].storeAction = .store
-            bgDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            
-            if let bgEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: bgDesc) {
-                bgEncoder.pushDebugGroup("Offscreen Background")
-                
-                // 1. Render Grid into background texture
-                if uniforms.showGrid != 0 {
-                    bgEncoder.setRenderPipelineState(gridRenderPipelineState)
-                    bgEncoder.setVertexBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    let nx = uniforms.gridRes.x
-                    let ny = uniforms.gridRes.y
-                    let numVertices = Int(2 * (nx + 1 + ny + 1))
-                    bgEncoder.drawPrimitives(type: MTLPrimitiveType.line, vertexStart: 0, vertexCount: numVertices)
-                }
-                
-                // 2. Render Particles into background texture (so they can be refracted!)
-                if uniforms.showParticles != 0 {
-                    bgEncoder.setRenderPipelineState(renderPipelineState)
-                    bgEncoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
-                    bgEncoder.setVertexBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-                    bgEncoder.drawPrimitives(type: MTLPrimitiveType.point, vertexStart: 0, vertexCount: Int(renderUniforms.numParticles))
-                }
-                
-                bgEncoder.popDebugGroup()
-                bgEncoder.endEncoding()
-            }
-        }
-
-        guard let renderPassDescriptor = view.currentRenderPassDescriptor,
-              let renderEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { 
-            return 
-        }
-        
-        // 9. Render Grid to main view (so we can see it normally too)
-        if uniforms.showGrid != 0 {
-            renderEncoder.pushDebugGroup("Render Grid")
-            renderEncoder.setRenderPipelineState(gridRenderPipelineState)
-            renderEncoder.setVertexBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            let nx = uniforms.gridRes.x
-            let ny = uniforms.gridRes.y
-            let numVertices = Int(2 * (nx + 1 + ny + 1))
-            renderEncoder.drawPrimitives(type: MTLPrimitiveType.line, vertexStart: 0, vertexCount: numVertices)
-            renderEncoder.popDebugGroup()
-        }
-        
-        // 10. Render Particles
-        if uniforms.showParticles != 0 {
-            renderEncoder.pushDebugGroup("Render Particles")
-            renderEncoder.setRenderPipelineState(renderPipelineState)
-            renderEncoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
-            renderEncoder.setVertexBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            renderEncoder.drawPrimitives(type: MTLPrimitiveType.point, vertexStart: 0, vertexCount: Int(renderUniforms.numParticles))
-            renderEncoder.popDebugGroup()
-        }
-        
-        // 11. Render Liquid Surface / Pixels
-        if uniforms.showLiquid != 0 {
-            let pipeline = (uniforms.renderMode == 2) ? pixelRenderPipelineState : liquidRenderPipelineState
-            
-            // Refraction fallback: if liquid mode but no texture, skip or fallback to pixels
-            if uniforms.renderMode == 1 && backgroundTexture == nil {
-                // Skip or could fallback to pixels if desired
-            } else {
-                renderEncoder.pushDebugGroup(uniforms.renderMode == 2 ? "Render Pixels" : "Render Liquid")
-                renderEncoder.setRenderPipelineState(pipeline)
-                renderEncoder.setVertexBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 1) // FIXED: Added vertex uniforms
-                renderEncoder.setFragmentBuffer(gridBuffer, offset: 0, index: 0)
-                renderEncoder.setFragmentBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-                
-                // Pass background texture for refraction (only for liquid)
-                if uniforms.renderMode == 1 {
-                    renderEncoder.setFragmentTexture(backgroundTexture, index: 0)
-                }
-                renderEncoder.drawPrimitives(type: MTLPrimitiveType.triangleStrip, vertexStart: 0, vertexCount: 4)
-                renderEncoder.popDebugGroup()
-            }
-        }
-        
-        // 12. Render Obstacle (Red Ball) - On top
-        if let obsBuf = obstacleVertexBuffer {
-            renderEncoder.pushDebugGroup("Render Obstacle")
-            renderEncoder.setRenderPipelineState(obstacleRenderPipelineState)
-            renderEncoder.setVertexBuffer(obsBuf, offset: 0, index: 0)
-            renderEncoder.setVertexBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            renderEncoder.setFragmentBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-            renderEncoder.drawPrimitives(type: MTLPrimitiveType.triangle, vertexStart: 0, vertexCount: 32 * 3) 
-            renderEncoder.popDebugGroup()
-        }
-        
-        renderEncoder.endEncoding()
-        
-        // Final Diagnostic Pass (Every 60 frames)
-        frameCount += 1
-        if frameCount % 60 == 0 {
-            if let countEncoder = commandBuffer.makeComputeCommandEncoder(),
-               let countBuf = diagnosticCountBuffer {
-                // Clear count
-                let ptr = countBuf.contents().assumingMemoryBound(to: UInt32.self)
-                ptr.pointee = 0
-                
-                countEncoder.pushDebugGroup("Count Active Particles")
-                countEncoder.setComputePipelineState(countActiveParticlesPipeline)
-                countEncoder.setBuffer(particleBuffer, offset: 0, index: 0)
-                countEncoder.setBuffer(countBuf, offset: 0, index: 1)
-                countEncoder.setBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
-                let numP = Int(renderUniforms.numParticles)
-                let threadsPerGroup = countActiveParticlesPipeline.maxTotalThreadsPerThreadgroup
-                let groups = (numP + threadsPerGroup - 1) / threadsPerGroup
-                countEncoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                                  threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-                countEncoder.popDebugGroup()
-                countEncoder.endEncoding()
-                
-                commandBuffer.addCompletedHandler { (cb: MTLCommandBuffer) in
-                    let result = countBuf.contents().assumingMemoryBound(to: UInt32.self).pointee
-                    // print("DIAGNOSTIC: Active Particles: \(result) / \(renderUniforms.numParticles)")
-                    if result < renderUniforms.numParticles / 2 && !self.isPaused {
-                        print("WARNING: More than 50% particles escaped/vanished. Resetting...")
-                    }
-                }
-            }
-        }
-
-        if let drawable = view.currentDrawable {
-            commandBuffer.present(drawable)
-        }
-        // Auto-Calibration (Frame 20) using GPU Buffer
-        // Only run if density is 0.0 (signaling Dam Break / Need Calibration)
-        if frameCount == 20 && uniforms.particleRestDensity == 0.0 {
-             if let densityBuf = densityBuffer,
-                let gridBuf = gridBuffer,
-                let calibBuf = calibrationBuffer {
-                 
-                 // Clear calibration buffer
-                 let ptr = calibBuf.contents().assumingMemoryBound(to: UInt32.self)
-                 ptr[0] = 0
-                 ptr[1] = 0
-                 
-                 if let calibEncoder = commandBuffer.makeComputeCommandEncoder() {
-                     calibEncoder.setComputePipelineState(sumFluidDensityPipeline)
-                     calibEncoder.setBuffer(gridBuf, offset: 0, index: 0)
-                     calibEncoder.setBuffer(densityBuf, offset: 0, index: 1)
-                     calibEncoder.setBuffer(calibBuf, offset: 0, index: 2)
-                     calibEncoder.setBytes(&renderUniforms, length: MemoryLayout<Uniforms>.stride, index: 3)
-                     let numCells = Int(renderUniforms.gridRes.x * renderUniforms.gridRes.y)
-                     let threadsPerGroup = sumFluidDensityPipeline.maxTotalThreadsPerThreadgroup
-                     let groups = (numCells + threadsPerGroup - 1) / threadsPerGroup
-                     calibEncoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                                       threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-                     calibEncoder.endEncoding()
-                 }
-                 
-                 commandBuffer.addCompletedHandler { [weak self] (cb: MTLCommandBuffer) in
-                     guard let self = self else { return }
-                     let ptr = calibBuf.contents().assumingMemoryBound(to: UInt32.self)
-                     let sumBits = ptr[0]
-                     let count = ptr[1]
-                     let sum = Float(bitPattern: sumBits)
-                     
-                     if count > 0 {
-                         let avgParams = sum / Float(count)
-                         let safeParams = max(avgParams, 4.0) // Safety clamp: prevent < 4.0 explosions
-                         DispatchQueue.main.async {
-                             self.uniforms.particleRestDensity = safeParams
-                             print("CALIBRATION: Rest Density set to \(safeParams) (raw: \(avgParams), based on \(count) cells)")
-                         }
-                     }
-                 }
-             }
-        }
-        
-        commandBuffer.commit()
+        // SwiftUI can still be laying out controls during this delegate call.
+        DispatchQueue.main.async { [weak self] in self?.resizeDrawable(to: size) }
     }
 
-    func applyShakeImpulse() {
-        guard let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
-        
-        encoder.setComputePipelineState(shakeParticlesPipeline)
+    func resizeDrawable(to size: CGSize) {
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return }
+        let viewport = SIMD2<Float>(Float(size.width), Float(size.height))
+        guard !hasDrawableSize || viewport != uniforms.viewportSize else { return }
+        #if os(iOS)
+        let height: Float = 5
+        #else
+        let height: Float = 3
+        #endif
+        let newDomain = SIMD2<Float>(height * max(0.2, min(viewport.x / viewport.y, 8)), height)
+        let scale = newDomain / uniforms.domainSize
+        uniforms.viewportSize = viewport
+        uniforms.domainSize = newDomain
+        pausedFrameSettings = nil
+        editRegionMin *= scale
+        editRegionMax *= scale
+        if !hasDrawableSize {
+            hasDrawableSize = true
+            resetSimulation()
+            return
+        }
+        // Preserve all phases and momentum across a live resize. The area of
+        // each particle follows the area of the domain.
+        hideObstacle()
+        uniforms.visualParticleRadius *= sqrt(scale.x * scale.y)
+        settings.zoomOffset *= scale
+        configureGrid()
+        syncSettings()
+        guard let command = commandQueue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else { return }
+        var factor = scale
+        encoder.setComputePipelineState(gpu.resize)
         encoder.setBuffer(particleBuffer, offset: 0, index: 0)
         encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-        
-        let threadsPerGroup = shakeParticlesPipeline.maxTotalThreadsPerThreadgroup
-        let threadgroups = MTLSize(width: (Int(uniforms.numParticles) + threadsPerGroup - 1) / threadsPerGroup, height: 1, depth: 1)
-        let threadsPerThreadgroup = MTLSize(width: threadsPerGroup, height: 1, depth: 1)
-        
-        encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerThreadgroup)
+        encoder.setBytes(&factor, length: 8, index: 2)
+        encoder.dispatchLinear(count: Int(uniforms.numParticles), pipeline: gpu.resize)
         encoder.endEncoding()
-        commandBuffer.commit()
+        command.commit()
+    }
+
+    func draw(in view: MTKView) {
+        let stopped = isPaused || settings.timeScale <= 0
+        if stopped && pausedFrameSettings == settings { return }
+        guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
+              let command = commandQueue.makeCommandBuffer() else { return }
+        encodeFrame(commandBuffer: command, renderPass: pass)
+        command.present(drawable)
+        command.commit()
+        pausedFrameSettings = stopped ? settings : nil
+        let now = CACurrentMediaTime()
+        if stopped {
+            performanceFrameCount = 0
+            lastPerformanceUpdate = now
+        } else {
+            performanceFrameCount += 1
+            if now - lastPerformanceUpdate >= 0.5 {
+                let fps = Double(performanceFrameCount) / (now - lastPerformanceUpdate)
+                performanceFrameCount = 0
+                lastPerformanceUpdate = now
+                DispatchQueue.main.async { [weak self] in self?.framesPerSecond = fps }
+            }
+        }
+    }
+
+    func encodeFrame(commandBuffer: MTLCommandBuffer, renderPass: MTLRenderPassDescriptor) {
+        syncSettings()
+        if !isPaused && uniforms.dt > 0 {
+            if let contact, settings.interactionMode == 3 {
+                emitWater(at: contact, within: commandBuffer)
+            }
+            let target = uniforms.obstaclePos
+            let start = previousBrush ?? target
+            let delta = target - start
+            let velocity = delta / uniforms.dt
+            uniforms.obstacleVel = velocity * min(1, 8 / max(0.001, length(velocity)))
+            var step = uniforms
+            step.dt /= Float(subSteps)
+            for n in 1...subSteps {
+                step.obstaclePos = start + delta * (Float(n) / Float(subSteps))
+                integrate(commandBuffer, step: &step)
+                step.time += step.dt
+            }
+            previousBrush = contact == nil ? nil : target
+            uniforms.time += uniforms.dt
+            expansion += (settings.volumeExpansion - expansion) * min(1, 2.4 * uniforms.dt)
+        }
+        render(commandBuffer, pass: renderPass)
+    }
+
+    // MARK: - Surface reconstruction
+    // Accumulate a smooth kernel per particle, once per displayed frame. The
+    // mip chain provides filtered density at several world-space length scales.
+    private func render(_ command: MTLCommandBuffer, pass: MTLRenderPassDescriptor) {
+        let viewport = uniforms.viewportSize
+        let reconstruct = settings.renderMode != .defaultView
+        let scale = min(1, max(0.32, uniforms.domainSize.y / (uniforms.particleRadius * uniforms.zoomLevel * viewport.y)))
+        let width = reconstruct ? max(1, Int(viewport.x * scale)) : 1
+        let height = reconstruct ? max(1, Int(viewport.y * scale)) : 1
+        uniforms.surfaceScale = Float(height) / viewport.y
+        if surfaceTexture?.width != width || surfaceTexture?.height != height {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height,
+                                                                 mipmapped: reconstruct)
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            surfaceTexture = device.makeTexture(descriptor: desc)
+        }
+        let byteCount = MemoryLayout<Uniforms>.stride
+        let count = Int(uniforms.numParticles)
+        if reconstruct, let surfaceTexture {
+            let splat = MTLRenderPassDescriptor()
+            splat.colorAttachments[0].texture = surfaceTexture
+            splat.colorAttachments[0].loadAction = .clear
+            splat.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+            splat.colorAttachments[0].storeAction = .store
+            if let encoder = command.makeRenderCommandEncoder(descriptor: splat) {
+                encoder.label = "Water • surface, aeration and temperature"
+                encoder.setRenderPipelineState(gpu.surface)
+                encoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&uniforms, length: byteCount, index: 1)
+                encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: count)
+                encoder.endEncoding()
+            }
+            if let filter = command.makeBlitCommandEncoder() {
+                filter.generateMipmaps(for: surfaceTexture)
+                filter.endEncoding()
+            }
+        }
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(8 / 255, 19 / 255, 33 / 255, 1)
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.label = "Water • lighting and particles"
+        encoder.setRenderPipelineState(gpu.composite)
+        encoder.setFragmentTexture(surfaceTexture, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: byteCount, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.setRenderPipelineState(gpu.points)
+        encoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
+        encoder.setVertexBytes(&uniforms, length: byteCount, index: 1)
+        encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: count)
+        if contact != nil {
+            encoder.setRenderPipelineState(gpu.brush)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        encoder.endEncoding()
+    }
+
+    // MARK: - Tools and settings
+
+    func applyShakeImpulse() {
+        guard let command = commandQueue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else { return }
+        encoder.setComputePipelineState(gpu.shake)
+        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
+        encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+        encoder.dispatchLinear(count: Int(uniforms.numParticles), pipeline: gpu.shake)
+        encoder.endEncoding()
+        command.commit()
+        pausedFrameSettings = nil
     }
 
     func setObstacle(x: Float, y: Float, reset: Bool) {
-        lastTouchPos = SIMD2<Float>(x, y)
-        isTouching = true
-        
-        if uniforms.interactionMode == 3 {
-            // Emit Mode: Continuous emission handled in draw() loop
-            // We just update the position here
-        } else {
-            let newPos = SIMD2<Float>(x, y)
-            if !reset && uniforms.obstaclePos.x > -50 {
-                // Low-Pass Filter (EMA) for smoother movement
-                let alpha: Float = 0.5
-                let smoothedPos = uniforms.obstaclePos * (1.0 - alpha) + newPos * alpha
-                
-                // Calculate velocity based on smoothed movement
-                var vel = (smoothedPos - uniforms.obstaclePos) / uniforms.dt
-                
-                // Speed Cap: Prevent simulation explosions from extreme mouse flicks
-                let maxSpeed: Float = 20.0
-                let speed = length(vel)
-                if speed > maxSpeed {
-                    vel = (vel / speed) * maxSpeed
-                }
-                
-                uniforms.obstacleVel = vel
-                uniforms.obstaclePos = smoothedPos
-            } else {
-                uniforms.obstacleVel = SIMD2<Float>(0, 0)
-                uniforms.obstaclePos = newPos
-            }
-            
-            // Ensure obstacle and particles stay within current dynamic domain
-            let h = uniforms.spacing
-            let r = uniforms.obstacleRadius
-            uniforms.obstaclePos.x = max(h + r, min(uniforms.domainSize.x - h - r, uniforms.obstaclePos.x))
-            uniforms.obstaclePos.y = max(h + r, min(uniforms.domainSize.y - h - r, uniforms.obstaclePos.y))
-        }
+        guard x.isFinite && y.isFinite else { return }
+        let margin = SIMD2<Float>(repeating: settings.interactionMode == 0 ? uniforms.obstacleRadius + uniforms.particleRadius * 2 : 0)
+        let point = simd_clamp(SIMD2(x, y), margin, uniforms.domainSize - margin)
+        if reset || contact == nil { previousBrush = point }
+        contact = point
+        uniforms.obstaclePos = point
     }
-    
-    // Phase 4 Helpers
-    func syncSettings() {
-        // 1. Core Simulation Parameters
-        let expansion = settings.volumeExpansion
-        
-        // Time Scaling logic: Scale subSteps with speed to maintain stability
-        let scale = settings.timeScale
-        let targetSubSteps = max(1, Int(ceil(scale * 3.0))) // 3 steps per 1.0x speed for safety
-        if self.subSteps != targetSubSteps {
-            self.subSteps = targetSubSteps
-        }
-        
-        let baseDt: Float = 1.0 / 60.0
-        uniforms.dt = baseDt * scale
-        
-        uniforms.showParticles = (settings.renderMode == .defaultView) ? 1 : 0
-        uniforms.showLiquid = (settings.renderMode == .liquid || settings.renderMode == .pixels) ? 1 : 0
-        uniforms.showGrid = settings.showGrid ? 1 : 0
-        uniforms.renderMode = Int32(settings.renderMode.rawValue)
-        uniforms.pixelSize = settings.pixelSize
-        uniforms.surfaceTension = settings.surfaceTension
-        
-        // Zoom and Pan
-        uniforms.zoomLevel = settings.zoomLevel
-        uniforms.zoomOffset = settings.zoomOffset
-        
-        // Gravity Control
+
+    func hideObstacle() {
+        previousBrush = nil
+        contact = nil
+        emissionRemainder = 0
+        uniforms.obstaclePos = SIMD2(repeating: -100)
+        uniforms.obstacleVel = .zero
+    }
+
+    private func emitWater(at position: SIMD2<Float>, within command: MTLCommandBuffer) {
+        let poolStart = Int(uniforms.numParticles)
+        let rate = min(12_000, max(320, 55 / uniforms.visualParticleRadius))
+        emissionRemainder += uniforms.dt * rate
+        let count = min(Int(emissionRemainder), particleCountLimit - poolStart)
+        emissionRemainder -= floor(emissionRemainder)
+        guard count > 0 else { return }
+        reserveParticles(poolStart + count, command: command, preserving: true)
+        guard let encoder = command.makeComputeCommandEncoder() else { return }
+        var emit = EmitUniforms(position: position, startIndex: UInt32(poolStart), count: UInt32(count), time: uniforms.time)
+        encoder.setComputePipelineState(gpu.emit)
+        encoder.setBuffer(particleBuffer, offset: 0, index: 0)
+        encoder.setBytes(&emit, length: MemoryLayout<EmitUniforms>.stride, index: 1)
+        encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+        encoder.dispatchLinear(count: count, pipeline: gpu.emit)
+        encoder.endEncoding()
+        uniforms.numParticles += UInt32(count)
+    }
+
+    private func syncSettings() {
+        let scale = min(2, max(0, settings.timeScale))
+        uniforms.dt = scale / 60
+        let nominalSpacing = uniforms.visualParticleRadius / 0.46
+        let nominalArea = 0.8660254 * nominalSpacing * nominalSpacing
+        let occupiedArea = Float(uniforms.numParticles) * nominalArea
+        let available = 0.92 * uniforms.domainSize.x * uniforms.domainSize.y
+        let growth = max(1, min(expansion, available / max(occupiedArea, 0.0001)))
+        uniforms.particleRadius = uniforms.visualParticleRadius * sqrt(growth)
+        uniforms.particleRestDensity = uniforms.spacing * uniforms.spacing / (nominalArea * growth)
+        // Bound particle travel at normal flow speeds without changing gravity
+        // or reducing the projection as the requested particle count grows.
+        let steps = min(3, max(2, 0.038 / uniforms.spacing))
+        subSteps = max(1, Int(ceil(steps * scale)))
+        uniforms.flipRatio = settings.preset == .calm ? 0.84 : (settings.preset == .crystal ? 0.9 : 0.955)
+        uniforms.gravity = settings.useGravity ? SIMD2(0, -9.8) : .zero
         #if os(iOS)
         if settings.useGyro, let data = motionManager.accelerometerData {
-            // Map accelerometer to gravity vector (scaling for effect)
-            // Reduced from 3.0 to 1.5 to prevent corner explosions
-            let gx = Float(data.acceleration.x) * 9.8 * 1.5 
-            let gy = Float(data.acceleration.y) * 9.8 * 1.5
-            uniforms.gravity = SIMD2<Float>(gx, gy)
-            uniforms.useGravity = 1 // Force gravity ON if Gyro is ON
-            
-            // Shake Detection (Splash)
-            let ax = data.acceleration.x
-            let ay = data.acceleration.y
-            let az = data.acceleration.z
-            let magnitude = sqrt(ax*ax + ay*ay + az*az)
-            
-            if magnitude > 2.5 {
-                 // Trigger Splash on Shake
-                 DispatchQueue.main.async {
-                     self.applyShakeImpulse()
-                 }
+            let a = data.acceleration
+            uniforms.gravity = SIMD2(Float(a.x), Float(a.y)) * 14.7
+            if a.x * a.x + a.y * a.y + a.z * a.z > 6.25 && !isPaused && scale > 0 {
+                applyShakeImpulse()
             }
-        } else {
-            uniforms.gravity = SIMD2<Float>(0, -9.8)
-            uniforms.useGravity = settings.useGravity ? 1 : 0
         }
         #else
-        uniforms.gravity = SIMD2<Float>(0, -9.8)
-        uniforms.useGravity = settings.useGravity ? 1 : 0
+        if settings.useGyro {
+            uniforms.gravity = macOSKeyGravity
+        } else if macOSKeyGravity != SIMD2<Float>(0, -9.8) {
+            macOSKeyGravity = SIMD2(0, -9.8)
+        }
         #endif
-
+        uniforms.renderMode = Int32(settings.renderMode.rawValue)
+        uniforms.showGrid = settings.showGrid ? 1 : 0
+        uniforms.pixelSize = settings.pixelSize
+        uniforms.surfaceTension = settings.surfaceTension
+        uniforms.zoomLevel = settings.zoomLevel
+        uniforms.zoomOffset = settings.zoomOffset
         uniforms.useHydrogenMod = settings.useHydrogenMod ? 1 : 0
         uniforms.hydrogenStrength = settings.hydrogenStrength
         uniforms.refractStrength = settings.refractStrength
@@ -858,248 +617,267 @@ class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         uniforms.interactionStrength = settings.interactionStrength
         uniforms.compensateDrift = settings.compensateDrift ? 1 : 0
         uniforms.separateParticles = settings.separateParticles ? 1 : 0
-        uniforms.expansionFactor = expansion
-        uniforms.time = Float(frameCount) / 60.0
-        
-        // 1. Maintain Hexagonal Spacing Baseline
-        uniforms.spacing = 0.02
-        uniforms.particleRadius = 0.006 * sqrt(expansion)
-        
-        // 2. Adjust Rest Density (High Cohesion Baseline: 16.0)
-        if uniforms.particleRestDensity > 0 {
-            uniforms.particleRestDensity = 16.0 / expansion
+        uniforms.temperature = settings.temperature
+    }
+
+    func setQualityMode(_ mode: ParticleLabQualityMode) {
+        settings.qualityMode = mode
+        automaticQualityEnabled = false
+    }
+
+    func setAutomaticQuality() {
+        automaticQualityEnabled = true
+        settings.qualityMode = ParticleLabResetPolicy.automaticQualityMode(forParticleCount: Int(uniforms.numParticles))
+    }
+
+    func resetViewport() {
+        settings.zoomLevel = 1.0
+        settings.zoomOffset = .zero
+    }
+
+    func applyPreset(_ preset: WaterPreset) {
+        settings.preset = preset
+
+        switch preset {
+        case .calm:
+            settings.surfaceTension = 0.18
+            settings.refractStrength = 0.035
+            settings.sssIntensity = 0.65
+            settings.interactionMode = 0
+            settings.interactionStrength = 0.8
+            settings.volumeExpansion = 1.0
+            settings.timeScale = 0.7
+            settings.useHydrogenMod = false
+            settings.hydrogenStrength = 0.8
+        case .dynamic:
+            settings.surfaceTension = 0.45
+            settings.refractStrength = 0.055
+            settings.sssIntensity = 0.9
+            settings.interactionMode = 2
+            settings.interactionStrength = 1.5
+            settings.volumeExpansion = 1.0
+            settings.timeScale = 1.0
+            settings.useHydrogenMod = false
+            settings.hydrogenStrength = 1.0
+        case .crystal:
+            settings.surfaceTension = 0.9
+            settings.refractStrength = 0.08
+            settings.sssIntensity = 1.15
+            settings.interactionMode = 1
+            settings.interactionStrength = 1.2
+            settings.volumeExpansion = 1.1
+            settings.timeScale = 0.85
+            settings.useHydrogenMod = true
+            settings.hydrogenStrength = 1.1
         }
     }
-    
-    func emitWater(at position: SIMD2<Float>, within commandBuffer: MTLCommandBuffer) {
-        let emitRate: UInt32 = 100 // Massively increased for GPU
-        let poolStart = uniforms.numParticles
-        
-        if poolStart + emitRate > UInt32(maxParticles) { return }
-        
-        // 1. Update CPU-side counter
-        uniforms.numParticles += emitRate
-        
-        // 2. Dispatch GPU Emitter
-        if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            encoder.setComputePipelineState(emitParticlesPipeline)
-            encoder.setBuffer(particleBuffer, offset: 0, index: 0)
-            
-            var emitParams = EmitUniforms(
-                position: position,
-                startIndex: poolStart,
-                count: emitRate,
-                time: Float(frameCount) * 0.01 + Float.random(in: 0...100)
-            )
-            encoder.setBytes(&emitParams, length: MemoryLayout<EmitUniforms>.stride, index: 1)
-            
-            let threadsPerGroup = emitParticlesPipeline.maxTotalThreadsPerThreadgroup
-            let groups = (Int(emitRate) + threadsPerGroup - 1) / threadsPerGroup
-            encoder.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1), 
-                                        threadsPerThreadgroup: MTLSize(width: threadsPerGroup, height: 1, depth: 1))
-            encoder.endEncoding()
-        }
-    }
-    func hideObstacle() {
-        isTouching = false
-        // Move obstacle far off-screen to stop interaction
-        uniforms.obstaclePos = SIMD2<Float>(-100, -100)
-        uniforms.obstacleVel = SIMD2<Float>(0, 0)
-    }
-    
-    func resetSimulation() {
+
+    // MARK: - Scene setup
+
+    func resetSystem() {
+        settings = SettingsState()
+        automaticQualityEnabled = true
+        applyPreset(settings.preset)
         resetToHexagonalPool()
     }
-    
-    func resetToRandom() {
-        frameCount = 0 // Reset frame tracking
-        uniforms.particleRestDensity = 0.0 // Force auto-calibration
-        
-        var particles = [Particle]()
-        for _ in 0..<maxParticles {
-            let x = Float.random(in: 0.1...0.9) * uniforms.domainSize.x
-            let y = Float.random(in: 0.1...0.9) * uniforms.domainSize.y
-            let color = packColor(r: 0.1, g: 0.4, b: 0.9, a: 1.0)
-            particles.append(Particle(position: SIMD2<Float>(x, y), velocity: SIMD2<Float>(0, 0), color: color))
+
+    func resetSimulation() {
+        resetToEditableRegion()
+    }
+
+    func resetToEditableRegion() {
+        hideObstacle()
+        uniforms.time = 0
+        expansion = 1
+        let target = selectedParticleCount
+        if automaticQualityEnabled {
+            settings.qualityMode = ParticleLabResetPolicy.automaticQualityMode(forParticleCount: target)
         }
-        uniforms.numParticles = UInt32(particles.count)
-        
-        // NO RESERVE needed for Random as it fills the budget
-        
+        let region = editableSpawnRegion
+        let spawn = fittedHexagonalPositions(in: region, targetCount: target)
+        let locations: [SIMD2<Float>]
+        if let randomSeed {
+            locations = ParticleSpawn2D.randomPositions(in: region, targetCount: target, seed: randomSeed)
+        } else {
+            locations = spawn.positions
+        }
+        uniforms.numParticles = UInt32(locations.count)
+        uniforms.visualParticleRadius = spawn.spacing * 0.46
+        configureGrid()
+        syncSettings()
+        var rng = ParticleLabRandomGenerator(seed: 0xD09E)
+        let particles = locations.map {
+            Particle(position: $0, heat: settings.temperature, seed: rng.nextFloat())
+        }
         updateParticleBuffer(with: particles)
     }
 
     func resetToHexagonalPool() {
-        frameCount = 0 
-        uniforms.particleRestDensity = 0.0 // Force auto-calibration at frame 20
-        
-        var particles = [Particle]()
-        let h = uniforms.spacing
-        let dx = h * 0.85 // Tightened to fit ~40k in 75% height
-        let dy = dx * (sqrt(3.0) / 2.0)
-        
-        let tankWidth = uniforms.domainSize.x
-        let tankHeight = uniforms.domainSize.y
-        
-        // Fill 75% of vertical space
-        let poolHeight: Float = tankHeight * 0.75 
-        let wallMargin: Float = h * 1.0
-        
-        let numX = Int(floor((tankWidth - 2.0 * wallMargin) / dx))
-        let numY = Int(floor((poolHeight - 2.0 * wallMargin) / dy))
-        
-        for i in 0..<numX {
-            for j in 0..<numY {
-                if particles.count >= maxParticles { break }
-                let offsetX = (j % 2 == 0 ? 0.0 : dx * 0.5)
-                let px = wallMargin + dx * Float(i) + offsetX
-                let py = wallMargin + dy * Float(j)
-                
-                particles.append(Particle(
-                    position: SIMD2<Float>(px, py),
-                    velocity: SIMD2<Float>(0, 0),
-                    color: packColor(r: 0.15, g: 0.45, b: 0.95, a: 1.0)
-                ))
-            }
-        }
-        uniforms.numParticles = UInt32(particles.count)
-        
-        let reserveCount = maxParticles - particles.count
-        if reserveCount > 0 {
-            for _ in 0..<reserveCount {
-                particles.append(Particle(
-                    position: SIMD2<Float>(-100, -100),
-                    velocity: SIMD2<Float>(0, 0),
-                    color: packColor(r: 0.2, g: 0.6, b: 1.0, a: 1.0)
-                ))
-            }
-        }
-        
-        updateParticleBuffer(with: particles)
+        randomSeed = nil
+        resetEditableRegionToDefault()
+        resetSimulation()
+    }
+
+    func resetToRandom() {
+        randomSeed = UInt64.random(in: 1...UInt64.max)
+        let inset = uniforms.domainSize * 0.23
+        setEditableRegion(min: inset, max: uniforms.domainSize - inset)
+        resetSimulation()
     }
 
     func resetToDamBreak() {
-        frameCount = 0 
-        uniforms.particleRestDensity = 0.0
-        
-        var particles = [Particle]()
-        let h = uniforms.spacing
-        let dx = h * 0.75 // Adjusted for 40k budget
-        let dy = dx * (sqrt(3.0) / 2.0)
-        
-        let relWaterWidth: Float = 0.5
-        let relWaterHeight: Float = 0.8
-        let tankWidth = uniforms.domainSize.x
-        let tankHeight = uniforms.domainSize.y
-        
-        let innerWidth = relWaterWidth * tankWidth - 2.0 * dx
-        let innerHeight = relWaterHeight * tankHeight - 2.0 * dx
-        let numX = Int(floor(innerWidth / dx))
-        let numY = Int(floor(innerHeight / dy))
-        
-        for i in 0..<numX {
-            for j in 0..<numY {
-                if particles.count >= maxParticles { break }
-                let offsetX = (j % 2 == 0 ? 0.0 : dx * 0.5)
-                let px = dx + dx * Float(i) + offsetX
-                let py = dx + dy * Float(j)
-                
-                particles.append(Particle(
-                    position: SIMD2<Float>(px, py),
-                    velocity: SIMD2<Float>(0, 0),
-                    color: packColor(r: 0.15, g: 0.45, b: 0.95, a: 1.0)
-                ))
-            }
-        }
-        uniforms.numParticles = UInt32(particles.count)
-        
-        let reserveCount = maxParticles - particles.count
-        if reserveCount > 0 {
-            for _ in 0..<reserveCount {
-                particles.append(Particle(
-                    position: SIMD2<Float>(-100, -100),
-                    velocity: SIMD2<Float>(0, 0),
-                    color: packColor(r: 0.2, g: 0.6, b: 1.0, a: 1.0)
-                ))
-            }
-        }
-        
-        updateParticleBuffer(with: particles)
+        randomSeed = nil
+        let d = uniforms.domainSize
+        setEditableRegion(min: d * SIMD2(0.01, 0.01), max: d * SIMD2(0.38, 0.84))
+        resetSimulation()
     }
-    
+
     func resetToCenterSplash() {
-        frameCount = 0 // Reset frame tracking for fade-in logic
-        uniforms.particleRestDensity = 0.0 // Force auto-calibration
-        
-        var particles = [Particle]()
-        let h = uniforms.spacing
-        let dx = h * 0.5 // Maximum density for Splash to hit 40k
-        let dy = dx * (sqrt(3.0) / 2.0)
-        
-        let tankWidth = uniforms.domainSize.x
-        let tankHeight = uniforms.domainSize.y
-        
-        // Match a column in the middle
-        let colWidth: Float = 1.0
-        let colHeight: Float = 2.4 // Taller column
-        let startX = (tankWidth - colWidth) * 0.5
-        
-        let numX = Int(floor(colWidth / dx))
-        let numY = Int(floor(colHeight / dy))
-        
-        for i in 0..<numX {
-            for j in 0..<numY {
-                if particles.count >= maxParticles { break }
-                let offsetX = (j % 2 == 0 ? 0.0 : dx * 0.5)
-                let px = startX + dx * Float(i) + offsetX
-                let py = (tankHeight - colHeight) + dy * Float(j) // Drop from top
-                
-                particles.append(Particle(
-                    position: SIMD2<Float>(px, py),
-                    velocity: SIMD2<Float>(0, 0),
-                    color: packColor(r: 0.15, g: 0.45, b: 0.95, a: 1.0)
-                ))
+        randomSeed = nil
+        let d = uniforms.domainSize
+        setEditableRegion(min: d * SIMD2(0.37, 0.27), max: d * SIMD2(0.63, 0.97))
+        resetSimulation()
+    }
+
+    private func fittedHexagonalPositions(in region: ParticleSpawnRegion2D, targetCount: Int) -> (positions: [SIMD2<Float>], spacing: Float) {
+        guard targetCount > 0 else { return ([], uniforms.spacing) }
+        let size = region.size
+        guard size.x > 0, size.y > 0 else { return ([], uniforms.spacing) }
+
+        var bestRows = 1
+        var bestColumns = targetCount
+        var bestSpacing: Float = 0
+        let rowScale = sqrt(Float(3.0)) * 0.5
+        let maxRows = max(1, min(targetCount, Int(ceil(sqrt(Float(targetCount)) * max(size.y / max(size.x, 0.001), 0.25) * 3.0)) + 16))
+
+        for rows in 1...maxRows {
+            let columns = Int(ceil(Float(targetCount) / Float(rows)))
+            let widthDivisor = max(Float(columns) - 0.5, 1.0)
+            let heightDivisor = max(Float(rows - 1) * rowScale, 1.0)
+            let spacing = min(size.x / widthDivisor, size.y / heightDivisor)
+            if spacing > bestSpacing {
+                bestSpacing = spacing
+                bestRows = rows
+                bestColumns = columns
             }
         }
-        uniforms.numParticles = UInt32(particles.count)
-        
-        // RE-FILL RESERVE
-        let reserveCount = maxParticles - particles.count
-        if reserveCount > 0 {
-            for _ in 0..<reserveCount {
-                particles.append(Particle(
-                    position: SIMD2<Float>(-100, -100),
-                    velocity: SIMD2<Float>(0, 0),
-                    color: packColor(r: 0.2, g: 0.6, b: 1.0, a: 1.0)
-                ))
+
+        let rowSpacing = bestSpacing * rowScale
+        let usedWidth = (Float(bestColumns) - 0.5) * bestSpacing
+        let usedHeight = max(Float(bestRows - 1) * rowSpacing, 0)
+        let origin = SIMD2<Float>(
+            region.min.x + max(size.x - usedWidth, 0) * 0.5,
+            region.min.y + max(size.y - usedHeight, 0) * 0.5
+        )
+
+        var positions: [SIMD2<Float>] = []
+        positions.reserveCapacity(targetCount)
+        for row in 0..<bestRows {
+            for column in 0..<bestColumns {
+                guard positions.count < targetCount else { break }
+                let offsetX = row.isMultiple(of: 2) ? Float(0) : bestSpacing * 0.5
+                positions.append(
+                    SIMD2<Float>(
+                        origin.x + Float(column) * bestSpacing + offsetX,
+                        origin.y + Float(row) * rowSpacing
+                    )
+                )
             }
         }
-        
-        updateParticleBuffer(with: particles)
+        return (positions, bestSpacing)
     }
-    
-    private func updateParticleBuffer(with particles: [Particle]) {
-        if particleBuffer == nil {
-            particleBuffer = device.makeBuffer(length: MemoryLayout<Particle>.stride * maxParticles, options: .storageModeShared)
+
+    var editableSpawnRegion: ParticleSpawnRegion2D {
+        if editRegionMax.x <= editRegionMin.x || editRegionMax.y <= editRegionMin.y {
+            return defaultPoolRegion()
         }
-        guard let buffer = particleBuffer else { return }
-        let ptr = buffer.contents().assumingMemoryBound(to: Particle.self)
-        for (i, p) in particles.enumerated() {
-            ptr[i] = p
-        }
-        // Fill remaining with out-of-bounds particles if needed
-        if particles.count < maxParticles {
-            for i in particles.count..<maxParticles {
-                ptr[i].position = SIMD2<Float>(-100, -100) // Unified hidden marker
-            }
-        }
+        return ParticleSpawnRegion2D(min: editRegionMin, max: editRegionMax)
     }
-    
-    private func packColor(r: Float, g: Float, b: Float, a: Float) -> UInt32 {
-        let ri = UInt32(max(0, min(255, r * 255)))
-        let gi = UInt32(max(0, min(255, g * 255)))
-        let bi = UInt32(max(0, min(255, b * 255)))
-        let ai = UInt32(max(0, min(255, a * 255)))
-        return (ai << 24) | (bi << 16) | (gi << 8) | ri
+
+    private func defaultPoolRegion() -> ParticleSpawnRegion2D {
+        let wallMargin: Float = 0.01
+        let poolHeight: Float = uniforms.domainSize.y * 0.75
+        return compactedSpawnRegion(ParticleSpawnRegion2D(
+            min: SIMD2<Float>(wallMargin, wallMargin),
+            max: SIMD2<Float>(uniforms.domainSize.x - wallMargin, poolHeight - wallMargin)
+        ))
     }
+
+    private func compactedSpawnRegion(_ region: ParticleSpawnRegion2D) -> ParticleSpawnRegion2D {
+        let spawnBoxScale: Float = 0.66
+        let center = (region.min + region.max) * 0.5
+        let halfSize = region.size * (spawnBoxScale * 0.5)
+        return ParticleSpawnRegion2D(min: center - halfSize, max: center + halfSize)
+    }
+
+    func resetEditableRegionToDefault() {
+        let region = defaultPoolRegion()
+        editRegionMin = region.min
+        editRegionMax = region.max
+    }
+
+    func setEditableRegion(min proposedMin: SIMD2<Float>, max proposedMax: SIMD2<Float>) {
+        let sortedMin = SIMD2<Float>(
+            Swift.min(proposedMin.x, proposedMax.x),
+            Swift.min(proposedMin.y, proposedMax.y)
+        )
+        let sortedMax = SIMD2<Float>(
+            Swift.max(proposedMin.x, proposedMax.x),
+            Swift.max(proposedMin.y, proposedMax.y)
+        )
+        let clamped = clampEditableRegion(ParticleSpawnRegion2D(min: sortedMin, max: sortedMax))
+        editRegionMin = clamped.min
+        editRegionMax = clamped.max
+    }
+
+    private func clampEditableRegion(_ region: ParticleSpawnRegion2D) -> ParticleSpawnRegion2D {
+        let margin: Float = max(uniforms.particleRadius, 0.005)
+        let minSize = SIMD2<Float>(
+            uniforms.domainSize.x * 0.06,
+            uniforms.domainSize.y * 0.06
+        )
+        var minPoint = SIMD2<Float>(
+            Swift.max(margin, Swift.min(region.min.x, uniforms.domainSize.x - margin - minSize.x)),
+            Swift.max(margin, Swift.min(region.min.y, uniforms.domainSize.y - margin - minSize.y))
+        )
+        var maxPoint = SIMD2<Float>(
+            Swift.min(uniforms.domainSize.x - margin, Swift.max(region.max.x, margin + minSize.x)),
+            Swift.min(uniforms.domainSize.y - margin, Swift.max(region.max.y, margin + minSize.y))
+        )
+
+        if maxPoint.x - minPoint.x < minSize.x {
+            let center = (minPoint.x + maxPoint.x) * 0.5
+            minPoint.x = center - minSize.x * 0.5
+            maxPoint.x = center + minSize.x * 0.5
+        }
+        if maxPoint.y - minPoint.y < minSize.y {
+            let center = (minPoint.y + maxPoint.y) * 0.5
+            minPoint.y = center - minSize.y * 0.5
+            maxPoint.y = center + minSize.y * 0.5
+        }
+
+        if minPoint.x < margin {
+            maxPoint.x += margin - minPoint.x
+            minPoint.x = margin
+        }
+        if maxPoint.x > uniforms.domainSize.x - margin {
+            minPoint.x -= maxPoint.x - (uniforms.domainSize.x - margin)
+            maxPoint.x = uniforms.domainSize.x - margin
+        }
+        if minPoint.y < margin {
+            maxPoint.y += margin - minPoint.y
+            minPoint.y = margin
+        }
+        if maxPoint.y > uniforms.domainSize.y - margin {
+            minPoint.y -= maxPoint.y - (uniforms.domainSize.y - margin)
+            maxPoint.y = uniforms.domainSize.y - margin
+        }
+
+        minPoint.x = Swift.max(margin, minPoint.x)
+        minPoint.y = Swift.max(margin, minPoint.y)
+        maxPoint.x = Swift.min(uniforms.domainSize.x - margin, maxPoint.x)
+        maxPoint.y = Swift.min(uniforms.domainSize.y - margin, maxPoint.y)
+        return ParticleSpawnRegion2D(min: minPoint, max: maxPoint)
+    }
+
 }

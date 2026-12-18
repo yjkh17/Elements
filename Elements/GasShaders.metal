@@ -15,8 +15,10 @@ struct RenderUniforms {
     float obstacleRadius;     // 4 bytes (offset 40)
     float _pad3;              // 4 bytes padding (offset 44)
     float2 gridRes;           // 8 bytes (offset 48)
-    float _pad4;              // 4 bytes (offset 56)
-    float _pad5;              // 4 bytes (offset 60) - Total: 64 bytes
+    float smokeDensity;
+    float pressureIntensity;
+    float vorticityIntensity;
+    float velocityIntensity;
 };
 
 // Rendering Flags (Bitmask)
@@ -28,6 +30,7 @@ struct RenderUniforms {
 #define FLAG_SCIENTIFIC  (1 << 5)
 #define FLAG_STREAMLINES (1 << 6)
 #define FLAG_VERTICAL    (1 << 7) // Phase 55: iOS Portrait Orientation
+#define FLAG_DARK_VOLUME (1 << 8)
 
 struct GasVertexOut {
     float4 position [[position]];
@@ -103,71 +106,75 @@ float3 getCustomSciColor(float val, float minVal, float maxVal) {
 
 fragment float4 gasFragment(GasVertexOut in [[stage_in]],
                             texture2d<float> densityTex [[texture(0)]],
-                            texture2d<float> velocityTex [[texture(1)]],
+                            texture2d<float> uTex [[texture(1)]],
                             texture2d<float> pressureTex [[texture(2)]],
                             texture2d<float> vorticityTex [[texture(3)]],
                             texture2d<float> obstacleTex [[texture(4)]],
-                            texture2d<float> streamTex [[texture(5)]],
+                            texture2d<float> vTex [[texture(5)]],
                             constant RenderUniforms &uniforms [[buffer(0)]])
 {
     float2 uv = in.uv;
     // Phase 45: Linear Sampler to eliminate "Vertical Grid Lines" (aliasing)
     constexpr sampler s(address::clamp_to_edge, filter::linear);
     
-    // Theme Switching
     bool showPressure = (uniforms.flags & FLAG_PRESSURE) || (uniforms.flags & FLAG_SCIENTIFIC);
+    bool darkVolume = uniforms.flags & FLAG_DARK_VOLUME;
     float den = densityTex.sample(s, uv).r;
+    float smoke = clamp(1.0 - den, 0.0, 1.0);
+    float smokeVolume = 1.0 - exp(-smoke * uniforms.smokeDensity);
+    float p = pressureTex.sample(s, uv).r;
+    float vort = vorticityTex.sample(s, uv).r;
+    float2 vel = float2(uTex.sample(s, uv).r, vTex.sample(s, uv).r);
+    float speed = length(vel);
     
-    // Default Backgrounds
-    float4 backgroundColor = showPressure ? float4(0, 0, 0, 1.0) : float4(1.0, 1.0, 1.0, 1.0);
-    float4 color = backgroundColor;
+    float heightShade = smoothstep(0.0, 1.0, 1.0 - uv.y);
+    float3 darkAir = mix(float3(0.010, 0.014, 0.020), float3(0.030, 0.042, 0.055), heightShade);
+    float3 lightAir = float3(0.94, 0.96, 0.98);
+    float3 color = darkVolume ? darkAir : lightAir;
     
-    // 1. Layer: Pressure / Gas Coloring
-    if (showPressure) {
-        float p = pressureTex.sample(s, uv).r;
-        // Phase 66: Calibration to physical units (~ -4000 to 4000)
-        // Match simulation clamp limits (-1000 to 1000) for varying pressure visibility
-        float3 pCol = getCustomSciColor(p, -1000.0, 1000.0);
+    // 1. Layer: volumetric smoke with a cheap Beer-Lambert lighting model.
+    if (uniforms.flags & FLAG_SMOKE) {
+        float denL = densityTex.sample(s, uv + float2(-1.5 / uniforms.gridRes.x, 0.0)).r;
+        float denR = densityTex.sample(s, uv + float2( 1.5 / uniforms.gridRes.x, 0.0)).r;
+        float denB = densityTex.sample(s, uv + float2(0.0,  1.5 / uniforms.gridRes.y)).r;
+        float denT = densityTex.sample(s, uv + float2(0.0, -1.5 / uniforms.gridRes.y)).r;
+        float2 grad = float2(denR - denL, denT - denB);
+        float3 normal = normalize(float3(-grad * 5.5, 1.0));
+        float3 lightDir = normalize(float3(-0.45, 0.65, 0.62));
+        float diffuse = clamp(dot(normal, lightDir), 0.0, 1.0);
+        float forwardScatter = pow(clamp(dot(normalize(float3(vel * 0.06, 1.0)), lightDir), 0.0, 1.0), 3.0);
+        float rim = pow(clamp(length(grad) * 4.0, 0.0, 1.0), 0.65);
         
-        if (uniforms.flags & FLAG_SMOKE) {
-            // Phase 66: Combo View (Vibrant Tinted Smoke on Black)
-            // Smoke is 0.0 (Black), Air is 1.0 (White). 
-            // Phase 71: Visual Density Enhancement
-            // Convert 'den' (1=Air, 0=Smoke) to 'smoke' (0=Air, 1=Smoke)
-            float smoke = clamp(1.0 - den, 0.0, 1.0);
-            
-            // Apply Power Curve to "thicken" the look
-            // larger power makes it thinner (pushes midtones to 0)
-            // smaller power (0.5) makes it thicker (pushes midtones to 1)
-            // Let's use 0.5 for a "Thick Gas" look.
-            smoke = pow(smoke, 0.5);
-            
-            float smokeAlpha = smoke;
-            color.rgb = pCol * smokeAlpha;
+        if (darkVolume) {
+            float3 smokeCore = float3(0.19, 0.22, 0.25);
+            float3 smokeLit = float3(0.74, 0.80, 0.84) * (0.22 + diffuse * 0.86) + float3(0.15, 0.23, 0.34) * forwardScatter;
+            float3 smokeCol = mix(smokeCore, smokeLit, clamp(diffuse + rim * 0.45, 0.0, 1.0));
+            color = mix(color, smokeCol, smokeVolume);
+            color += rim * smokeVolume * float3(0.16, 0.24, 0.32);
         } else {
-            // Phase 66: Pressure Only (Full Heatmap)
-            color.rgb = pCol;
+            float displayVal = 1.0 - pow(smokeVolume, 0.55);
+            color = float3(displayVal);
         }
-    } else if (uniforms.flags & FLAG_SMOKE) {
-        // Pure Smoke Mode: White Background, Black Smoke
-        // Phase 71: Visual Density Enhancement
-        // densityTex: 1.0 = Clean Air (White), 0.0 = Dense Smoke (Black)
-        float smoke = clamp(1.0 - den, 0.0, 1.0);
-        
-        // Boost Thicknes: pow(s, 0.4) makes 0.5 -> 0.75 opacity (darker)
-        smoke = pow(smoke, 0.4); 
-        
-        // Invert back to display color (0 = Black/Smoke, 1 = White/Air)
-        float displayVal = 1.0 - smoke;
-        
-        color = float4(displayVal, displayVal, displayVal, 1.0);
     }
     
-    // 2. Layer: Vorticity (Overlay)
+    // 2. Layer: pressure and velocity diagnostics, blended over the smoke instead
+    // of replacing it so the result remains readable in the realistic mode.
+    if (showPressure) {
+        float3 pCol = getCustomSciColor(p, -1000.0, 1000.0);
+        float pressureMask = darkVolume ? max(smokeVolume, 0.18) : 0.65;
+        color = mix(color, pCol, clamp(uniforms.pressureIntensity * pressureMask, 0.0, 1.0));
+    }
+    
+    if (uniforms.flags & FLAG_VELOCITY) {
+        float velocityMask = clamp(speed * uniforms.velocityIntensity, 0.0, 1.0);
+        float3 velocityCol = mix(float3(0.02, 0.35, 0.85), float3(1.0, 0.72, 0.18), velocityMask);
+        color = mix(color, velocityCol, velocityMask * 0.42);
+    }
+    
     if (uniforms.flags & FLAG_VORTICITY) {
-        float vort = abs(vorticityTex.sample(s, uv).r);
-        float3 vCol = showPressure ? float3(1, 1, 0) : float3(1, 0, 0); // Yellow on black, Red on white
-        color.rgb = mix(color.rgb, vCol, clamp(vort * 0.2, 0.0, 0.5));
+        float vortMask = clamp(abs(vort) * uniforms.vorticityIntensity, 0.0, 1.0);
+        float3 vCol = vort > 0.0 ? float3(0.18, 0.72, 1.0) : float3(1.0, 0.38, 0.14);
+        color = mix(color, vCol, vortMask * (darkVolume ? 0.58 : 0.36));
     }
     
     // 3. Layer: Obstacle Clipping (Analytic SDF)
@@ -185,10 +192,11 @@ fragment float4 gasFragment(GasVertexOut in [[stage_in]],
         float AA = fwidth(d);
         float alpha = 1.0 - smoothstep(r - AA, r + AA, d);
         float3 obstacleColor = showPressure ? float3(0,0,0) : float3(0.5, 0.5, 0.5);
-        color.rgb = mix(color.rgb, obstacleColor, alpha);
+        color = mix(color, obstacleColor, alpha);
     }
     
-    return color;
+    color = pow(max(color, 0.0), float3(0.92));
+    return float4(color, 1.0);
 }
 
 // ----------------------------------------------------------------------------

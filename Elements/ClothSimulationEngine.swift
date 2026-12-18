@@ -118,9 +118,9 @@ class ClothSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     
     override init() {
         print("DEBUG: ClothSimulationEngine Init")
-        guard let device = MTLCreateSystemDefaultDevice() else { fatalError("Metal not supported") }
-        self.device = device
-        self.commandQueue = device.makeCommandQueue()!
+        let context = MetalContext.shared
+        self.device = context.device
+        self.commandQueue = context.commandQueue
         
         let depthStencilDesc = MTLDepthStencilDescriptor()
         depthStencilDesc.depthCompareFunction = .lessEqual
@@ -139,7 +139,7 @@ class ClothSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     }
     
     func setupPipelines() {
-        guard let library = device.makeDefaultLibrary() else { return }
+        let library = MetalContext.shared.library
         
         func makeCompute(_ name: String) -> MTLComputePipelineState {
             guard let fn = library.makeFunction(name: name) else { fatalError("Func \(name) not found") }
