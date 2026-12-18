@@ -282,15 +282,43 @@ struct WaterBenchmark {
         precondition(abs(meanY(resting) - meanY(initial)) < 0.02, "Unexpected drift with gravity off")
         let region = engine.editableSpawnRegion
         let center = (region.min + region.max) * 0.5
+        let radius = engine.uniforms.obstacleRadius
+        let displaced = try brush(0, at: center, frames: 3)
+        precondition(displaced.allSatisfy { distance($0.position, center) >= radius }, "Particles entered the solid body")
+
+        // Start from rest for each impulse, so motion left by a different
+        // tool cannot accidentally satisfy either direction check.
+        func localSpeed(mode: Int, frames: Int) throws -> Float {
+            engine.resetToHexagonalPool()
+            let moved = try brush(mode, at: center, frames: frames)
+            var count = 0, total: Float = 0
+            for particle in moved {
+                let delta = particle.position - center
+                let r = length(delta)
+                guard r > radius * 0.2 && r < radius else { continue }
+                let axis = mode == 1 ? SIMD2(-delta.y, delta.x) : delta
+                total += dot(axis / r, particle.velocity)
+                count += 1
+            }
+            precondition(count > 0, "No particles in the brush test region")
+            return total / Float(count)
+        }
+        let circulation = try localSpeed(mode: 1, frames: 5)
+        let radialSpeed = try localSpeed(mode: 2, frames: 1)
+        precondition(circulation > 0.1, "Vortex did not impart circulation")
+        precondition(radialSpeed > 0.01, "Repel did not push particles outward")
+        engine.resetToHexagonalPool()
         let frozen = try brush(4, at: center, frames: 24)
         let ice = frozen.filter { $0.phase == 1 }.count
         precondition(ice > 0 && ice < initial.count / 4, "Freeze brush failed to freeze a local region")
         let heated = try brush(5, at: center, frames: 24)
         let vapor = heated.filter { $0.phase == 2 }.count
         precondition(heated.filter { $0.phase == 1 }.count < ice && vapor > 0, "Heat brush did not melt and boil")
+        let beforeGrowth = engine.particleBuffer!.length
         let poured = try brush(3, at: SIMD2(center.x, region.max.y + 0.1), frames: 6)
         precondition(poured.count > initial.count, "Pour tool did not emit particles")
-        precondition(zip(initial, poured).allSatisfy { $0.seed == $1.seed }, "Pour lost existing particles")
+        precondition(engine.particleBuffer!.length > beforeGrowth, "Buffer growth path was not exercised")
+        precondition(zip(heated, poured).allSatisfy { $0.seed == $1.seed }, "Pour lost existing particles")
 
         engine.isPaused = true
         let paused = try advance(3)
@@ -307,7 +335,33 @@ struct WaterBenchmark {
         pass = resize(640, 768)
         let resized = try advance(10)
         precondition(resized.count == poured.count, "Resize lost particles")
-        print("Water smoke passed, local ice", ice, "vapor", vapor, "emitted", poured.count - initial.count,
-              "gravity, pause, zero time scale, resume and resize")
+        // A hot bath should fill the headspace, not squeeze all the vapor
+        // onto the ceiling. Cooling should return these same particles.
+        engine.particleCountTarget = 8192
+        engine.resetToHexagonalPool()
+        engine.settings.temperature = -30
+        let solid = try advance(60)
+        precondition(solid.allSatisfy { $0.phase == 1 && $0.velocity == .zero })
+        engine.settings.temperature = 110
+        let steam = try advance(240)
+        let heights = steam.map { $0.position.y }
+        precondition(steam.allSatisfy { $0.phase == 2 } && heights.max()! - heights.min()! > 0.25)
+        engine.settings.temperature = 20
+        let condensed = try advance(90)
+        precondition(condensed.count == solid.count && condensed.allSatisfy { $0.phase == 0 })
+
+        engine.resetToRandom()
+        let original = try readParticles(engine)
+        engine.resetSimulation()
+        let restarted = try readParticles(engine)
+        precondition(sameState(original, restarted), "Restart changed the random seed")
+        engine.resetToCenterSplash()
+        let splash = try readParticles(engine)
+        let d = engine.uniforms.domainSize
+        precondition(splash.count == original.count && splash.contains { $0.position.y > d.y * 0.7 }
+                     && splash.contains { $0.position.y < d.y * 0.2 })
+        print("Water smoke passed, solid body, swirl", circulation, "repel", radialSpeed,
+              "local ice", ice, "vapor", vapor, "emitted", poured.count - initial.count,
+              "gravity, pause, zero time scale, resume, resize, thermal cycle, random restart and splash")
     }
 }

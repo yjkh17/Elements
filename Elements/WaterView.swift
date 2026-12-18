@@ -13,13 +13,14 @@ struct WaterView: View {
 
     #if os(macOS)
     @State private var isEditing = false
+    @State private var controlFrames: [String: CGRect] = [:]
     #else
     @State private var isEditing = true
+    @State private var revealTask: Task<Void, Never>?
     #endif
     @State private var showUI = true
     @State private var controlsHidden = false
     @State private var isDrawerOpen = false
-    @State private var revealTask: Task<Void, Never>?
     @State private var spawnCount = Float(WaterSimulationEngine.defaultParticleCount)
 
     private var isRunning: Bool {
@@ -27,25 +28,92 @@ struct WaterView: View {
     }
 
     var body: some View {
-        SimulationHUDContainer(
-            title: "Water",
-            subtitle: isEditing ? "Move the water or drag a corner to resize" : "2D PIC/FLIP · \(engine.settings.preset.rawValue)",
-            accentColor: .cyan,
-            statusItems: waterStatusItems,
-            isPaused: !isRunning,
-            showUI: $showUI,
-            isDrawerOpen: $isDrawerOpen,
-            onExit: { onExit?() }
-        ) {
-            MetalView(
-                engine: engine,
-                showUI: showUI,
-                isDrawerOpen: isDrawerOpen,
-                isEditing: isEditing,
-                onInteractionStart: hideDuringInteraction,
-                onInteractionEnd: revealAfterInteraction,
-                onDoubleTap: toggleControls
-            )
+        Group {
+            #if os(macOS)
+            canvas
+                .overlay {
+                    WaterMacControls(
+                        engine: engine, isRunning: isRunning, isEditing: isEditing,
+                        isVisible: showUI, inspectorOpen: $isDrawerOpen, spawnCount: $spawnCount,
+                        onExit: { onExit?() }, togglePlayback: togglePlayback, toggleEditing: toggleEditing,
+                        toggleControls: toggleControls, loadScene: loadScene
+                    )
+                    .onPreferenceChange(WaterControlFrames.self) { controlFrames = $0 }
+                }
+                .ignoresSafeArea()
+                .onChange(of: engine.settings.useGravity) { _, enabled in
+                    if !enabled { engine.settings.useGyro = false }
+                }
+                .onChange(of: engine.settings.useGyro) { _, enabled in
+                    if enabled { engine.settings.useGravity = true }
+                }
+            #else
+            SimulationHUDContainer(
+                title: "Water",
+                subtitle: isEditing ? "Move the water or drag a corner to resize" : "2D PIC/FLIP · \(engine.settings.preset.rawValue)",
+                accentColor: .cyan,
+                statusItems: waterStatusItems,
+                isPaused: !isRunning,
+                showUI: $showUI,
+                isDrawerOpen: $isDrawerOpen,
+                onExit: { onExit?() }
+            ) {
+                canvas.ignoresSafeArea()
+            } bottomContent: {
+                dock
+            } drawerContent: {
+                controls
+            }
+            #endif
+        }
+        .environment(\.colorScheme, .dark)
+        .onAppear { engine.isPaused = isEditing }
+        .onDisappear {
+            #if os(iOS)
+            revealTask?.cancel()
+            #endif
+            engine.hideObstacle()
+            engine.isPaused = true
+        }
+        .simulatorShortcuts(
+            onExit: {
+                #if os(macOS)
+                if controlsHidden {
+                    toggleControls()
+                    return
+                }
+                if isEditing && !isDrawerOpen {
+                    toggleEditing()
+                    return
+                }
+                #endif
+                if isDrawerOpen { isDrawerOpen = false }
+                else { onExit?() }
+            },
+            onPlayPause: togglePlayback,
+            onReset: { loadScene(engine.resetSimulation) },
+            onToggleGravity: { engine.settings.useGravity.toggle() },
+            onSelectPreset: { index in
+                let presets = WaterPreset.allCases
+                if presets.indices.contains(index) { engine.applyPreset(presets[index]) }
+            }
+        )
+    }
+
+    private var canvas: some View {
+        #if os(macOS)
+        let view = MetalView(
+            engine: engine, showUI: showUI, isDrawerOpen: isDrawerOpen, isEditing: isEditing,
+            onDoubleTap: toggleControls, excludedControls: controlFrames
+        )
+        #else
+        let view = MetalView(
+            engine: engine, showUI: showUI, isDrawerOpen: isDrawerOpen, isEditing: isEditing,
+            onInteractionStart: hideDuringInteraction, onInteractionEnd: revealAfterInteraction,
+            onDoubleTap: toggleControls
+        )
+        #endif
+        return view
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 if isEditing {
@@ -68,34 +136,9 @@ struct WaterView: View {
                 }
                 #endif
             }
-            .ignoresSafeArea()
-        } bottomContent: {
-            dock
-        } drawerContent: {
-            controls
-        }
-        .environment(\.colorScheme, .dark)
-        .onAppear { engine.isPaused = isEditing }
-        .onDisappear {
-            revealTask?.cancel()
-            engine.hideObstacle()
-            engine.isPaused = true
-        }
-        .simulatorShortcuts(
-            onExit: {
-                if isDrawerOpen { isDrawerOpen = false }
-                else { onExit?() }
-            },
-            onPlayPause: togglePlayback,
-            onReset: { loadScene(engine.resetSimulation) },
-            onToggleGravity: { engine.settings.useGravity.toggle() },
-            onSelectPreset: { index in
-                let presets = WaterPreset.allCases
-                if presets.indices.contains(index) { engine.applyPreset(presets[index]) }
-            }
-        )
     }
 
+    #if os(iOS)
     private var waterStatusItems: [LabStatusItem] {
         let grid = engine.uniforms.gridRes
         return [
@@ -140,11 +183,6 @@ struct WaterView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 13, weight: .bold))
-                    #if os(macOS)
-                    Text("CONTROLS")
-                        .font(.system(size: 10, weight: .bold))
-                        .tracking(0.8)
-                    #endif
                 }
                 .foregroundStyle(.white)
                 .frame(height: 38)
@@ -176,12 +214,12 @@ struct WaterView: View {
         VStack(alignment: .leading, spacing: 18) {
             HUDControlSection(title: "Scene", icon: "water.waves") {
                 HStack(spacing: 8) {
-                    CommandTile(title: "Pool", icon: "water.waves") { loadScene(engine.resetToHexagonalPool) }
-                    CommandTile(title: "Dam break", icon: "square.split.2x1.fill") { loadScene(engine.resetToDamBreak) }
+                    CommandTile(title: "Pool", icon: "water.waves") { loadScene(engine.resetToHexagonalPool, fit: true) }
+                    CommandTile(title: "Dam break", icon: "square.split.2x1.fill") { loadScene(engine.resetToDamBreak, fit: true) }
                 }
                 HStack(spacing: 8) {
-                    CommandTile(title: "Splash", icon: "drop.fill") { loadScene(engine.resetToCenterSplash) }
-                    CommandTile(title: "Random", icon: "dice.fill") { loadScene(engine.resetToRandom) }
+                    CommandTile(title: "Splash", icon: "drop.fill") { loadScene(engine.resetToCenterSplash, fit: true) }
+                    CommandTile(title: "Random", icon: "dice.fill") { loadScene(engine.resetToRandom, fit: true) }
                 }
                 particleControl
             }
@@ -190,8 +228,7 @@ struct WaterView: View {
                 WaterPresetStrip(selectedPreset: engine.settings.preset, onSelect: engine.applyPreset)
                 HUDSliderItem(label: "Time scale", icon: "clock.fill", value: $engine.settings.timeScale, range: 0...2, format: "%.2f×", accentColor: .cyan)
                 HUDSliderItem(label: "Temperature", icon: "thermometer.medium", value: $engine.settings.temperature, range: -30...110, format: "%.1f°C", accentColor: .cyan)
-                if let tool = waterInteractionOptions.first(where: { $0.id == engine.settings.interactionMode }),
-                   [1, 2, 4, 5].contains(tool.id) {
+                if let tool = waterInteractionOptions.first(where: { $0.id == engine.settings.interactionMode }), tool.id != 0 {
                     HUDSliderItem(label: "\(tool.title) strength", icon: tool.icon, value: $engine.settings.interactionStrength, range: 0.1...3, accentColor: tool.color)
                 }
                 HStack(spacing: 8) {
@@ -219,12 +256,7 @@ struct WaterView: View {
                         .onChange(of: engine.settings.useGravity) { _, enabled in
                             if !enabled { engine.settings.useGyro = false }
                         }
-                    #if os(macOS)
-                    HUDIconToggle(isOn: $engine.settings.useGyro, icon: "arrowkeys", label: "Arrow keys", accentColor: .cyan)
-                        .help("Use the arrow keys to steer gravity with the drawer closed")
-                    #else
                     HUDIconToggle(isOn: $engine.settings.useGyro, icon: "iphone.gen3", label: "Tilt steer", accentColor: .cyan)
-                    #endif
                     HUDIconToggle(isOn: $engine.settings.useHydrogenMod, icon: "hexagon.fill", label: "H-Bonding", accentColor: .cyan)
                 }
                 .onChange(of: engine.settings.useGyro) { _, enabled in
@@ -263,12 +295,6 @@ struct WaterView: View {
                 }
             }
 
-            #if os(macOS)
-            Text("Pinch or use the mouse wheel to zoom. Scroll or right-drag to pan. Double-click to hide or show controls.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            #endif
             CommandTile(title: "Restore defaults", icon: "arrow.counterclockwise") {
                 spawnCount = Float(WaterSimulationEngine.defaultParticleCount)
                 loadScene(engine.resetSystem)
@@ -303,6 +329,8 @@ struct WaterView: View {
         }
     }
 
+    #endif
+
     private func togglePlayback() {
         engine.hideObstacle()
         let pause = isRunning
@@ -316,27 +344,33 @@ struct WaterView: View {
             isEditing = false
         } else {
             engine.isPaused = true
-            engine.resetViewport()
-            loadScene(engine.resetSimulation)
+            isDrawerOpen = false
+            loadScene(engine.resetSimulation, fit: true)
             isEditing = true
             if controlsHidden { toggleControls() }
         }
     }
 
     // A scene load is explicit. Pausing or resuming never respawns the water.
-    private func loadScene(_ load: () -> Void) {
+    private func loadScene(_ load: () -> Void, fit: Bool = false) {
+        if fit { engine.resetViewport() }
         spawnCount = Float(WaterSimulationEngine.particlePolicy.rounded(spawnCount))
         engine.particleCountTarget = spawnCount
         load()
+        #if os(iOS)
         isDrawerOpen = false
+        #endif
     }
 
     private func toggleControls() {
+        #if os(iOS)
         revealTask?.cancel()
+        #endif
         controlsHidden.toggle()
         withAnimation(.easeOut(duration: 0.2)) { showUI = !controlsHidden }
     }
 
+    #if os(iOS)
     private func hideDuringInteraction() {
         revealTask?.cancel()
         withAnimation(.easeOut(duration: 0.16)) { showUI = false }
@@ -351,16 +385,17 @@ struct WaterView: View {
             withAnimation(.easeOut(duration: 0.22)) { showUI = true }
         }
     }
+    #endif
 }
 
-private struct WaterInteractionOption: Identifiable {
+struct WaterInteractionOption: Identifiable {
     let id: Int
     let title: String
     let icon: String
     let color: Color
 }
 
-private let waterInteractionOptions = [
+let waterInteractionOptions = [
     WaterInteractionOption(id: 0, title: "Obstacle", icon: "circle.fill", color: .orange),
     WaterInteractionOption(id: 2, title: "Push", icon: "burst.fill", color: .yellow),
     WaterInteractionOption(id: 3, title: "Pour", icon: "drop.fill", color: .cyan),
@@ -369,6 +404,7 @@ private let waterInteractionOptions = [
     WaterInteractionOption(id: 5, title: "Heat", icon: "flame.fill", color: .red)
 ]
 
+#if os(iOS)
 private struct WaterToolPicker: View {
     @Binding var selection: Int
 
@@ -508,6 +544,8 @@ struct CommandTile: View {
     }
 }
 
+#endif
+
 // Platform-Agnostic Visual Effect View
 #if os(macOS)
 typealias ViewRepresentable = NSViewRepresentable
@@ -559,6 +597,7 @@ private struct WaterEditRegionOverlay: View {
     let canvasSize: CGSize
 
     @State private var dragStartRegion: ParticleSpawnRegion2D?
+    @State private var lastCanvasSize: CGSize?
 
     var body: some View {
         let region = engine.editableSpawnRegion
@@ -596,6 +635,16 @@ private struct WaterEditRegionOverlay: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .coordinateSpace(name: "WaterSpawn")
+        .task(id: canvasSize) {
+            // Rebuild the lattice at the final aspect ratio while editing.
+            // A live or paused simulation never mounts this overlay.
+            let initial = lastCanvasSize == nil
+            lastCanvasSize = canvasSize
+            guard !initial else { return }
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, dragStartRegion == nil else { return }
+            engine.resetSimulation()
+        }
         .allowsHitTesting(canvasSize.width > 0 && canvasSize.height > 0)
     }
 
@@ -665,16 +714,13 @@ private struct WaterEditRegionOverlay: View {
     }
 
     private func handlePosition(_ handle: WaterEditHandle, in rect: CGRect) -> CGPoint {
-        switch handle {
-        case .lowerLeft:
-            return CGPoint(x: rect.minX, y: rect.maxY)
-        case .lowerRight:
-            return CGPoint(x: rect.maxX, y: rect.maxY)
-        case .upperLeft:
-            return CGPoint(x: rect.minX, y: rect.minY)
-        case .upperRight:
-            return CGPoint(x: rect.maxX, y: rect.minY)
-        }
+        let left = handle == .lowerLeft || handle == .upperLeft
+        let lower = handle == .lowerLeft || handle == .lowerRight
+        let x = left ? rect.minX : rect.maxX
+        let y = lower ? rect.maxY : rect.minY
+        // Keep the whole 32-point hit target reachable near the tank walls.
+        return CGPoint(x: max(16, min(x, canvasSize.width - 16)),
+                       y: max(16, min(y, canvasSize.height - 16)))
     }
 
     private func worldToScreen(_ point: SIMD2<Float>) -> CGPoint {

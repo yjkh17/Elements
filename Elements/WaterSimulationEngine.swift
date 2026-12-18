@@ -11,7 +11,7 @@ struct Particle {
     var velocity: SIMD2<Float> = .zero
     var heat: Float = 20
     var foam: Float = 0
-    var padding: Float = 0 // phase: 0 liquid, 1 ice, 2 vapor
+    var phase: Float = 0 // phase: 0 liquid, 1 ice, 2 vapor
     var seed: Float = 0
 }
 
@@ -53,6 +53,7 @@ struct Uniforms {
     var useHydrogenMod: Int32 = 0
     var warmStart: Float = 0
     var surfaceScale: Float = 1
+    var sampleSpeed: UInt32 = 0
 }
 enum RenderMode: Int, CaseIterable, Identifiable {
     case defaultView = 0
@@ -87,6 +88,10 @@ enum WaterPreset: String, CaseIterable, Identifiable {
 
 
 struct SettingsState: Equatable {
+    #if os(macOS)
+    static let brushRange: ClosedRange<Float> = 0.3...2.5
+    var brushScale: Float = 1
+    #endif
     var preset: WaterPreset = .dynamic
     #if os(macOS)
     var renderMode: RenderMode = .liquid
@@ -118,7 +123,6 @@ struct EmitUniforms {
     var position: SIMD2<Float>
     var startIndex: UInt32
     var count: UInt32
-    var time: Float
 }
 
 private struct WaterPipelines {
@@ -179,7 +183,11 @@ private struct PressureLevel {
 }
 
 final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
+    #if os(macOS)
+    static let particlePolicy = ParticleCountPolicy(defaultCount: 196_608)
+    #else
     static let particlePolicy = ParticleCountPolicy(defaultCount: 40_000)
+    #endif
     static let descriptor = ParticleLabDescriptor(dimension: .twoD, particlePolicy: particlePolicy)
     static let defaultParticleCount = particlePolicy.defaultCount
     static let maxParticleCount = particlePolicy.maximumCount
@@ -192,11 +200,24 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     private var levels = [PressureLevel]()
     private var surfaceTexture: MTLTexture?
     private var previousStep: Float = 0
+    // Poll completed GPU samples only. Nothing in the frame loop waits for a
+    // readback, even if Metal is several frames behind the display link.
+    private struct FlowSample {
+        let sum: MTLBuffer
+        var command: MTLCommandBuffer?
+        var count: UInt32 = 0
+    }
+    private var samples: [FlowSample]
+    private var sampleIndex = 0
+    private var fastFlow = false
     private var expansion: Float = 1
     private var emissionRemainder: Float = 0
     private var previousBrush: SIMD2<Float>?
     private var contact: SIMD2<Float>?
-    private var randomSeed: UInt64?
+    private enum SpawnShape {
+        case box, random(UInt64), splash
+    }
+    private var spawnShape = SpawnShape.box
     private var lastPerformanceUpdate = CACurrentMediaTime()
     private var performanceFrameCount = 0
     private var pausedFrameSettings: SettingsState?
@@ -216,15 +237,15 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     private(set) var subSteps = 1
     var particleCountLimit: Int { Self.maxParticleCount }
     var selectedParticleCount: Int { Self.particlePolicy.rounded(particleCountTarget) }
-    var selectedParticleDensity: Float {
-        Float(selectedParticleCount) / max(uniforms.domainSize.x * uniforms.domainSize.y, 0.001)
-    }
 
     override init() {
         let context = MetalContext.shared
         device = context.device
         commandQueue = context.commandQueue
         gpu = WaterPipelines(context)
+        samples = (0..<4).map { _ in
+            FlowSample(sum: context.device.makeBuffer(length: 4, options: .storageModeShared)!)
+        }
         super.init()
         applyPreset(settings.preset)
         resetToHexagonalPool()
@@ -242,11 +263,16 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     // million particles placed in the smallest draggable box, on a Retina display.
     private func configureGrid() {
         let d = uniforms.domainSize
+        let budget: Float
+        switch settings.qualityMode {
+        case .fast: budget = 144_000
+        case .balanced: budget = 320_000
         #if os(macOS)
-        let budget: Float = 560_000
+        case .ultra: budget = 560_000
         #else
-        let budget: Float = 320_000
+        case .ultra: budget = 320_000
         #endif
+        }
         let h = max(uniforms.visualParticleRadius / 0.46 * 2.15, sqrt(d.x * d.y / budget))
         let size = SIMD2<UInt32>(max(8, UInt32((d.x / h).rounded())), max(8, UInt32((d.y / h).rounded())))
         uniforms.spacing = sqrt(d.x * d.y / Float(size.x * size.y))
@@ -269,7 +295,8 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     // queue, so there is no need to block the UI on a GPU fence at reset.
     private func reserveParticles(_ count: Int, command: MTLCommandBuffer, preserving: Bool) {
         let stride = MemoryLayout<Particle>.stride
-        if let particleBuffer, particleBuffer.length >= count * stride { return }
+        if let particleBuffer, particleBuffer.length >= count * stride,
+           preserving || particleBuffer.length < count * stride * 3 { return }
         let powerOfTwo = 1 << (Int.bitWidth - (count - 1).leadingZeroBitCount)
         let capacity = min(Self.maxParticleCount, powerOfTwo)
         let newBuffer = device.makeBuffer(length: stride * capacity, options: .storageModePrivate)!
@@ -365,7 +392,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         solvePressure(encoder)
         encoder.setBytes(&step, length: MemoryLayout<Uniforms>.stride, index: 0)
         run(gpu.project, level.paddedCount, grid, faces, level.pressure)
-        run(gpu.advect, n, particles, faces, grid, heads, neighbors)
+        run(gpu.advect, n, particles, faces, grid, heads, neighbors, samples[sampleIndex].sum)
         if step.separateParticles != 0 || step.surfaceTension > 0 || step.useHydrogenMod != 0 {
             run(gpu.separate, n, particles, heads, neighbors)
         }
@@ -380,7 +407,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     }
 
     func resizeDrawable(to size: CGSize) {
-        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite else { return }
+        guard size.width >= 1, size.height >= 1, size.width.isFinite, size.height.isFinite else { return }
         let viewport = SIMD2<Float>(Float(size.width), Float(size.height))
         guard !hasDrawableSize || viewport != uniforms.viewportSize else { return }
         #if os(iOS)
@@ -419,10 +446,18 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        // MTKView can already have its final drawable size when its delegate
+        // is attached. It may never issue the initial resize callback.
+        if !hasDrawableSize { resizeDrawable(to: view.drawableSize) }
+        guard hasDrawableSize else { return }
         let stopped = isPaused || settings.timeScale <= 0
         if stopped && pausedFrameSettings == settings { return }
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let command = commandQueue.makeCommandBuffer() else { return }
+        if !stopped && pausedFrameSettings != nil {
+            performanceFrameCount = 0
+            lastPerformanceUpdate = CACurrentMediaTime()
+        }
         encodeFrame(commandBuffer: command, renderPass: pass)
         command.present(drawable)
         command.commit()
@@ -442,7 +477,29 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         }
     }
 
+    private func sampleFlow(_ command: MTLCommandBuffer) -> Bool {
+        // Consume the newest completed sample. A stale scene's results are
+        // invalidated on restart without reusing its in-flight storage.
+        for offset in 1...samples.count {
+            let i = (sampleIndex + samples.count - offset) % samples.count
+            let sample = samples[i]
+            guard sample.count > 0, sample.command?.status == .completed else { continue }
+            let sum = sample.sum.contents().load(as: UInt32.self)
+            let meanSquare = Float(sum) / (16 * Float(sample.count))
+            fastFlow = meanSquare > (fastFlow ? 1.0 : 2.25)
+            break
+        }
+        if let pending = samples[sampleIndex].command, pending.status != .completed && pending.status != .error {
+            return false
+        }
+        samples[sampleIndex].sum.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+        samples[sampleIndex].command = command
+        samples[sampleIndex].count = uniforms.numParticles
+        return true
+    }
+
     func encodeFrame(commandBuffer: MTLCommandBuffer, renderPass: MTLRenderPassDescriptor) {
+        let measure = !isPaused && settings.timeScale > 0 && sampleFlow(commandBuffer)
         syncSettings()
         if !isPaused && uniforms.dt > 0 {
             if let contact, settings.interactionMode == 3 {
@@ -457,9 +514,11 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
             step.dt /= Float(subSteps)
             for n in 1...subSteps {
                 step.obstaclePos = start + delta * (Float(n) / Float(subSteps))
+                step.sampleSpeed = measure && n == subSteps ? 1 : 0
                 integrate(commandBuffer, step: &step)
                 step.time += step.dt
             }
+            if measure { sampleIndex = (sampleIndex + 1) % samples.count }
             previousBrush = contact == nil ? nil : target
             uniforms.time += uniforms.dt
             expansion += (settings.volumeExpansion - expansion) * min(1, 2.4 * uniforms.dt)
@@ -536,10 +595,30 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         pausedFrameSettings = nil
     }
 
+    #if os(macOS)
+    var brushRadius: Float {
+        // Pour uses the particle spacing for its nozzle and a fixed cursor.
+        let scale: Float = settings.interactionMode == 3 ? 1 : settings.brushScale
+        return min(0.15 * scale, min(uniforms.domainSize.x, uniforms.domainSize.y) * 0.4)
+    }
+    #endif
+
+    func brushCenter(_ point: SIMD2<Float>) -> SIMD2<Float> {
+        #if os(macOS)
+        let radius = brushRadius
+        #else
+        let radius = uniforms.obstacleRadius
+        #endif
+        let margin = SIMD2<Float>(repeating: settings.interactionMode == 0 ? radius + uniforms.particleRadius * 2 : 0)
+        return simd_clamp(point, margin, uniforms.domainSize - margin)
+    }
+
     func setObstacle(x: Float, y: Float, reset: Bool) {
         guard x.isFinite && y.isFinite else { return }
-        let margin = SIMD2<Float>(repeating: settings.interactionMode == 0 ? uniforms.obstacleRadius + uniforms.particleRadius * 2 : 0)
-        let point = simd_clamp(SIMD2(x, y), margin, uniforms.domainSize - margin)
+        #if os(macOS)
+        uniforms.obstacleRadius = brushRadius
+        #endif
+        let point = brushCenter(SIMD2(x, y))
         if reset || contact == nil { previousBrush = point }
         contact = point
         uniforms.obstaclePos = point
@@ -562,7 +641,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         guard count > 0 else { return }
         reserveParticles(poolStart + count, command: command, preserving: true)
         guard let encoder = command.makeComputeCommandEncoder() else { return }
-        var emit = EmitUniforms(position: position, startIndex: UInt32(poolStart), count: UInt32(count), time: uniforms.time)
+        var emit = EmitUniforms(position: position, startIndex: UInt32(poolStart), count: UInt32(count))
         encoder.setComputePipelineState(gpu.emit)
         encoder.setBuffer(particleBuffer, offset: 0, index: 0)
         encoder.setBytes(&emit, length: MemoryLayout<EmitUniforms>.stride, index: 1)
@@ -570,6 +649,14 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         encoder.dispatchLinear(count: count, pipeline: gpu.emit)
         encoder.endEncoding()
         uniforms.numParticles += UInt32(count)
+        if automaticQualityEnabled {
+            let mode = ParticleLabResetPolicy.automaticQualityMode(forParticleCount: poolStart + count)
+            if mode != settings.qualityMode {
+                settings.qualityMode = mode
+                configureGrid()
+                syncSettings()
+            }
+        }
     }
 
     private func syncSettings() {
@@ -584,8 +671,12 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         uniforms.particleRestDensity = uniforms.spacing * uniforms.spacing / (nominalArea * growth)
         // Bound particle travel at normal flow speeds without changing gravity
         // or reducing the projection as the requested particle count grows.
-        let steps = min(3, max(2, 0.038 / uniforms.spacing))
-        subSteps = max(1, Int(ceil(steps * scale)))
+        let maxSteps: Float = settings.qualityMode == .fast ? 2 : (settings.qualityMode == .balanced ? 3 : 4)
+        let steps = min(maxSteps, max(2, 0.038 / uniforms.spacing))
+        // Use a shorter step during impacts. Hysteresis avoids oscillating
+        // between rates as the pool settles.
+        let boost: Float = (fastFlow || contact != nil) && uniforms.spacing < 0.018 ? 1 : 0
+        subSteps = max(1, Int(ceil((steps + boost) * scale)))
         uniforms.flipRatio = settings.preset == .calm ? 0.84 : (settings.preset == .crystal ? 0.9 : 0.955)
         uniforms.gravity = settings.useGravity ? SIMD2(0, -9.8) : .zero
         #if os(iOS)
@@ -613,6 +704,10 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         uniforms.hydrogenStrength = settings.hydrogenStrength
         uniforms.refractStrength = settings.refractStrength
         uniforms.sssIntensity = settings.sssIntensity
+        #if os(macOS)
+        uniforms.obstacleRadius = brushRadius
+        if let contact { uniforms.obstaclePos = brushCenter(contact) }
+        #endif
         uniforms.interactionMode = Int32(settings.interactionMode)
         uniforms.interactionStrength = settings.interactionStrength
         uniforms.compensateDrift = settings.compensateDrift ? 1 : 0
@@ -621,13 +716,17 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     }
 
     func setQualityMode(_ mode: ParticleLabQualityMode) {
-        settings.qualityMode = mode
         automaticQualityEnabled = false
+        settings.qualityMode = mode
+        configureGrid()
+        syncSettings()
     }
 
     func setAutomaticQuality() {
         automaticQualityEnabled = true
         settings.qualityMode = ParticleLabResetPolicy.automaticQualityMode(forParticleCount: Int(uniforms.numParticles))
+        configureGrid()
+        syncSettings()
     }
 
     func resetViewport() {
@@ -688,55 +787,88 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     func resetToEditableRegion() {
         hideObstacle()
         uniforms.time = 0
+        fastFlow = false
+        for i in samples.indices { samples[i].count = 0 }
         expansion = 1
         let target = selectedParticleCount
         if automaticQualityEnabled {
             settings.qualityMode = ParticleLabResetPolicy.automaticQualityMode(forParticleCount: target)
         }
         let region = editableSpawnRegion
-        let spawn = fittedHexagonalPositions(in: region, targetCount: target)
-        let locations: [SIMD2<Float>]
-        if let randomSeed {
-            locations = ParticleSpawn2D.randomPositions(in: region, targetCount: target, seed: randomSeed)
-        } else {
-            locations = spawn.positions
+        let spawn: (positions: [SIMD2<Float>], spacing: Float)
+        switch spawnShape {
+        case .box:
+            spawn = fittedHexagonalPositions(in: region, targetCount: target)
+        case .random(let seed):
+            let spacing = ParticleSpawn2D.hexSpacing(for: region.area, targetCount: target, minimumSpacing: 0)
+            spawn = (ParticleSpawn2D.randomPositions(in: region, targetCount: target, seed: seed), spacing)
+        case .splash:
+            spawn = splashPositions(in: region, count: target)
         }
-        uniforms.numParticles = UInt32(locations.count)
+        uniforms.numParticles = UInt32(spawn.positions.count)
         uniforms.visualParticleRadius = spawn.spacing * 0.46
         configureGrid()
         syncSettings()
         var rng = ParticleLabRandomGenerator(seed: 0xD09E)
-        let particles = locations.map {
+        let particles = spawn.positions.map {
             Particle(position: $0, heat: settings.temperature, seed: rng.nextFloat())
         }
         updateParticleBuffer(with: particles)
     }
 
     func resetToHexagonalPool() {
-        randomSeed = nil
+        spawnShape = .box
         resetEditableRegionToDefault()
         resetSimulation()
     }
 
     func resetToRandom() {
-        randomSeed = UInt64.random(in: 1...UInt64.max)
+        spawnShape = .random(UInt64.random(in: 1...UInt64.max))
         let inset = uniforms.domainSize * 0.23
         setEditableRegion(min: inset, max: uniforms.domainSize - inset)
         resetSimulation()
     }
 
     func resetToDamBreak() {
-        randomSeed = nil
+        spawnShape = .box
         let d = uniforms.domainSize
         setEditableRegion(min: d * SIMD2(0.01, 0.01), max: d * SIMD2(0.38, 0.84))
         resetSimulation()
     }
 
     func resetToCenterSplash() {
-        randomSeed = nil
+        spawnShape = .splash
         let d = uniforms.domainSize
-        setEditableRegion(min: d * SIMD2(0.37, 0.27), max: d * SIMD2(0.63, 0.97))
+        setEditableRegion(min: d * SIMD2(0.005, 0.005), max: d * SIMD2(0.995, 0.95))
         resetSimulation()
+    }
+
+    // Fill a circular drop and a shallow bed at the same rest density. Derive
+    // the bed count from the actual disk lattice to preserve the requested N.
+    private func splashPositions(in region: ParticleSpawnRegion2D, count: Int) -> (positions: [SIMD2<Float>], spacing: Float) {
+        let size = region.size
+        let radius = min(size.x * 0.21, size.y * 0.16)
+        let center = region.max - SIMD2(size.x / 2, radius)
+        let pool = ParticleSpawnRegion2D(min: region.min, max: region.min + size * SIMD2(1, 0.29))
+        let area = pool.area + .pi * radius * radius
+        let spacing = ParticleSpawn2D.hexSpacing(for: area, targetCount: count, minimumSpacing: 0)
+        let rowHeight = spacing * sqrt(3) * 0.5
+        let radiusInRows = Int(radius / rowHeight)
+        var drop = [SIMD2<Float>]()
+        for row in -radiusInRows...radiusInRows {
+            let dy = Float(row) * rowHeight
+            let extent = sqrt(max(0, radius * radius - dy * dy)) / spacing
+            let offset: Float = row.isMultiple(of: 2) ? 0 : 0.5
+            let first = Int(ceil(-extent - offset))
+            let last = Int(floor(extent - offset))
+            guard last >= first else { continue }
+            for column in first...last {
+                drop.append(center + SIMD2((Float(column) + offset) * spacing, dy))
+            }
+        }
+        var bed = fittedHexagonalPositions(in: pool, targetCount: count - drop.count)
+        bed.positions.append(contentsOf: drop)
+        return bed
     }
 
     private func fittedHexagonalPositions(in region: ParticleSpawnRegion2D, targetCount: Int) -> (positions: [SIMD2<Float>], spacing: Float) {

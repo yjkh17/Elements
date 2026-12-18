@@ -18,12 +18,12 @@ struct Uniforms {
     int interactionMode, renderMode, showGrid, compensateDrift;
     int separateParticles, useHydrogenMod;
     float warmStart, surfaceScale;
+    uint sampleSpeed;
 };
 
 struct EmitUniforms {
     float2 position;
     uint startIndex, count;
-    float time;
 };
 
 static uint hash32(uint x) {
@@ -219,8 +219,11 @@ kernel void waterDivergence(constant Uniforms &u [[buffer(0)]], const device Cel
     pressure[id] = u.warmStart > 0 ? pressure[id] * u.warmStart : 0;
 }
 
-static float weightedNeighbors(const device float *p, Equation e, uint i, uint w) {
-    return dot(float4(e.links), float4(p[i-1], p[i+1], p[i-w], p[i+w]));
+// Difference form preserves a constant pressure exactly, even when diagonal
+// and link coefficients are rounded independently to half precision.
+static float residual(const device float *p, Equation e, uint i, uint w) {
+    float4 neighborDelta = float4(p[i-1], p[i+1], p[i-w], p[i+w]) - p[i];
+    return e.rhs + dot(float4(e.links), neighborDelta) - float(e.freeSurface) * p[i];
 }
 
 // Red / black Gauss-Seidel. Every dispatch writes only one parity and only
@@ -234,8 +237,7 @@ kernel void waterRelax(constant uint2 &size [[buffer(0)]], const device Equation
     uint i = indexOf(c, size.x);
     Equation e = eq[i];
     if (e.diagonal == 0) return;
-    float target = (e.rhs + weightedNeighbors(pressure, e, i, size.x + 2)) / float(e.diagonal);
-    pressure[i] = mix(pressure[i], target, 1.2f);
+    pressure[i] += 1.2f * residual(pressure, e, i, size.x + 2) / float(e.diagonal);
 }
 
 // Restrict the residual over a 2x2 block. Coarse edges only connect wet
@@ -264,10 +266,12 @@ kernel void waterRestrict(constant uint2 &fine [[buffer(0)]], const device Equat
             links[x] += l[x];
             links[2+y] += l[2+y];
             a += float(e.freeSurface);
-            rhs += e.rhs + weightedNeighbors(pressure, e, i, w) - pressure[i] * (dot(l, float4(1)) + float(e.freeSurface));
+            rhs += residual(pressure, e, i, w);
         }
     }
-    coarseEq[id] = equation(links * 0.5f, a * 0.5f, rhs);
+    // Double the distance between coarse pressure samples, but retain
+    // the original air boundary distance to keep the surface anchored.
+    coarseEq[id] = equation(links * 0.5f, a, rhs);
 }
 
 kernel void waterProlong(constant uint2 &fine [[buffer(0)]], const device Equation *eq [[buffer(1)]],
@@ -288,7 +292,7 @@ kernel void waterProlong(constant uint2 &fine [[buffer(0)]], const device Equati
     float x = xOpen ? correction[j+dx] : center;
     float y = yOpen ? correction[j+dy] : center;
     float xy = xOpen && yOpen && coarseEq[j+dx+dy].diagonal > 0 ? correction[j+dx+dy] : center;
-    pressure[i] += 0.82f * (9 * center + 3 * (x+y) + xy) / 16.0f;
+    pressure[i] += 0.90f * (9 * center + 3 * (x+y) + xy) / 16.0f;
 }
 
 kernel void waterProject(constant Uniforms &u [[buffer(0)]], const device Cell *grid [[buffer(1)]],
@@ -341,23 +345,37 @@ static void confine(thread Particle &p, constant Uniforms &u) {
 
 // A fixed-size spatial hash bounds memory even when the spawn region is tiny.
 // Links are immutable throughout relaxation. Hash collisions are rejected by
-// exact distance and cell tests.
+// the exact distance test.
 struct Neighbor { float2 position; int next; float phase; };
 static uint bucket(int2 c, constant Uniforms &u) {
-    return ((uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u)) & u.binMask;
+    // Keep adjacent bins contiguous for coherent SIMD gathers. Restrict the
+    // pitch to avoid repeating a bucket inside a single 3x3 search.
+    uint pitch = min(uint(ceil(u.domainSize.x / (u.particleRadius * 3.4f))) + 1, u.binMask / 3);
+    return (uint(c.x) + uint(c.y) * pitch) & u.binMask;
 }
 
 kernel void waterAdvect(constant Uniforms &u [[buffer(0)]], device Particle *particles [[buffer(1)]],
                         const device float4 *faces [[buffer(2)]], const device Cell *grid [[buffer(3)]],
                         device atomic_int *heads [[buffer(4)]], device Neighbor *nodes [[buffer(5)]],
-                        uint id [[thread_position_in_grid]]) {
+                        device atomic_uint *energy [[buffer(6)]],
+                        uint id [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     if (id >= u.numParticles) return;
     Particle p = particles[id];
     float2 scale = float2(u.gridRes) / u.domainSize;
     if (p.phase == 2) {
-        float drift = sin(p.seed * 63 + u.time * 3 + p.position.y * 6);
-        p.velocity += (float2(drift * 1.2f, 1.6f) - p.velocity) * (2.2f * u.dt);
+        // Buoyancy lifts the plume. A return flow under the lid spreads
+        // vapor across the headspace instead of pinning it to the top row.
+        float2 uv = p.position / u.domainSize;
+        float eddy = sin(uv.x * 16 + u.time * 1.3f + p.seed * 2);
+        float drift = sin(p.seed * 63 + u.time * 2.5f + uv.y * 12);
+        float lift = 1.65f * (1 - smoothstep(0.35f, 0.92f, uv.y));
+        float ceiling = smoothstep(0.68f, 1.0f, uv.y);
+        float2 flow = float2(drift * 0.85f + eddy * 0.48f, lift + eddy * 0.57f - ceiling * 0.85f);
+        flow.x += 1.15f * (1 - smoothstep(0.0f, 0.12f, uv.x) - smoothstep(0.88f, 1.0f, uv.x));
+        p.velocity += (flow - p.velocity) * (2.6f * u.dt);
         p.position += p.velocity * u.dt;
+        if (p.position.y > u.domainSize.y - u.particleRadius && p.velocity.y > 0)
+            p.velocity.y *= -0.65f;
         confine(p, u);
     } else if (p.phase == 0) {
         float2 q = p.position * scale;
@@ -385,9 +403,17 @@ kernel void waterAdvect(constant Uniforms &u [[buffer(0)]], device Particle *par
             v += kick;
             transport += kick;
         }
-        p.velocity = limitLength(v, 12);
+        // Weak drag represents losses at the front and back of the tank.
+        // Express it per second so subdivision does not change the damping.
+        p.velocity = limitLength(v, 12) * (1 - 0.105f * u.dt);
         p.position += limitLength(transport, 12) * u.dt;
         confine(p, u);
+    }
+    if (u.sampleSpeed != 0) {
+        // One atomic per SIMD group. Even at the 12 unit/s velocity cap,
+        // a million particles fit into a 32-bit sum with four fraction bits.
+        float v2 = simd_sum(min(dot(p.velocity, p.velocity), 144.0f));
+        if (lane == 0) atomic_fetch_add_explicit(energy, uint(round(16 * v2)), memory_order_relaxed);
     }
     particles[id] = p;
     if (p.phase != 2 && (u.separateParticles != 0 || u.surfaceTension > 0 || u.useHydrogenMod != 0)) {
@@ -416,7 +442,7 @@ kernel void waterSeparate(constant Uniforms &u [[buffer(0)]], device Particle *p
                 Neighbor b = nodes[j];
                 float2 d = p.position - b.position;
                 float r2 = dot(d, d);
-                if (j != int(id) && r2 < reach * reach && all(int2(b.position / reach) == key)) {
+                if (j != int(id) && r2 < reach * reach) {
                     float r = sqrt(r2);
                     float2 n = d * rsqrt(max(r2, 1e-16f));
                     if (r < 1e-8f) {
@@ -447,4 +473,234 @@ kernel void waterSeparate(constant Uniforms &u [[buffer(0)]], device Particle *p
     p.velocity += limitLength(cohesion, 4.0f) * (u.dt * 0.73f);
     confine(p, u);
     particles[id] = p;
+}
+
+// MARK: - Surface reconstruction and lighting
+static float2 waterClip(float2 world, constant Uniforms &u) {
+    return ((world - u.zoomOffset) * 2 / u.domainSize - 1) * u.zoomLevel;
+}
+static float worldToPixels(constant Uniforms &u) {
+    return u.viewportSize.y * u.zoomLevel / u.domainSize.y;
+}
+
+struct Splat {
+    float4 position [[position]];
+    float size [[point_size]];
+    half4 field;
+};
+
+vertex Splat waterSplatVertex(const device Particle *particles [[buffer(0)]], constant Uniforms &u [[buffer(1)]],
+                              uint id [[vertex_id]]) {
+    Particle p = particles[id];
+    float2 clip = waterClip(p.position, u);
+    float radius = u.particleRadius * worldToPixels(u) * u.surfaceScale;
+    float support = max(2.0f, 3.8f * radius);
+    // Normalize a compact cubic kernel to unit density at hexagonal packing.
+    float weight = 5.21f * radius * radius / (support * support);
+    if (p.phase == 2) clip = -100;
+    return { float4(clip, 0, 1), 2 * support,
+             half4(float4(1, p.foam, p.phase == 1 ? 1 : 0, saturate((p.heat - 45) / 65)) * weight) };
+}
+
+fragment half4 waterSplatFragment(Splat in [[stage_in]], float2 coord [[point_coord]]) {
+    half2 q = half2(coord * 2 - 1);
+    half w = saturate(1.0h - dot(q,q));
+    return in.field * (w * w * w);
+}
+
+vertex float4 waterScreenVertex(uint id [[vertex_id]]) {
+    return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+}
+
+static float waterHash(float2 p) {
+    float3 a = fract(p.xyx * float3(0.1031f, 0.1030f, 0.0973f));
+    a += dot(a, a.yzx + 33.33f);
+    return fract((a.x + a.y) * a.z);
+}
+
+static float waterNoise(float2 p) {
+    float2 i = floor(p), f = fract(p);
+    f = f*f*(3-2*f);
+    return mix(mix(waterHash(i), waterHash(i+float2(1,0)), f.x),
+               mix(waterHash(i+float2(0,1)), waterHash(i+1), f.x), f.y);
+}
+
+static float3 environment(float2 uv) {
+    float2 d = uv - float2(0.42f, -0.36f);
+    float light = saturate(1 - 0.66f * dot(d, d));
+    return float3(0.017f, 0.034f, 0.061f) + float3(0.033f, 0.062f, 0.09f) * light * light;
+}
+
+static float gridLines(float2 q, float2 pixel) {
+    float2 edge = abs(fract(q + 0.5f) - 0.5f) / pixel;
+    return (1 - smoothstep(0.18f, 0.92f, min(edge.x, edge.y))) * (1 - smoothstep(0.32f, 0.7f, max(pixel.x, pixel.y)));
+}
+
+constexpr sampler linearField(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+static float fieldAt(texture2d<half> field, float2 uv, float lod) {
+    return float(field.sample(linearField, uv, level(lod)).r);
+}
+
+static float2 densitySlope(texture2d<half> field, float2 uv, float2 dx, float lod) {
+    return float2(fieldAt(field, uv - float2(dx.x, 0), lod) - fieldAt(field, uv + float2(dx.x, 0), lod),
+                  fieldAt(field, uv - float2(0, dx.y), lod) - fieldAt(field, uv + float2(0, dx.y), lod));
+}
+
+fragment float4 waterComposite(float4 position [[position]], constant Uniforms &u [[buffer(1)]],
+                               texture2d<half> field [[texture(0)]]) {
+    float2 uv = position.xy / u.viewportSize;
+    float2 world = (float2(uv.x, 1-uv.y) - 0.5f) * u.domainSize / u.zoomLevel + u.domainSize * 0.5f + u.zoomOffset;
+    float2 cell = world / u.domainSize * float2(u.gridRes);
+    float2 cellPixel = float2(u.gridRes) / (u.viewportSize * u.zoomLevel);
+    float grid = u.showGrid ? gridLines(cell, cellPixel) : 0.0f;
+    float3 bg = environment(uv) + float3(0.047f,0.078f,0.096f) * grid;
+    if (u.renderMode == 0) return float4(bg, 1);
+    if (u.renderMode == 2) {
+        float2 texel = max(float2(3), 0.5f * u.pixelSize / cellPixel);
+        float2 center = (floor(position.xy / texel) + 0.5f) * texel;
+        float4 state = float4(field.sample(linearField, center / u.viewportSize, level(0)));
+        float2 local = abs(fract(position.xy / texel) - 0.5f) * texel;
+        float2 size = texel * 0.5f - local;
+        float3 color = mix(float3(0.04,0.32,0.89), float3(0.07,0.96,0.95), saturate(state.r * 0.8f));
+        color = mix(color, float3(0.85f,0.99f,1), saturate(state.g + state.b));
+        return float4(mix(bg, color, smoothstep(0.05f, 0.95f, min(size.x,size.y)) * step(0.22f, state.r)), 1);
+    }
+
+    float4 state = float4(field.sample(linearField, uv, level(0)));
+    float density = state.r;
+    float aa = clamp(fwidth(density) * 0.58f, 0.012f, 0.155f);
+    float coverage = smoothstep(0.235f - aa, 0.235f + aa, density);
+    if (coverage <= 0) return float4(bg, 1);
+
+    float px = worldToPixels(u);
+    float2 texel = 1 / (u.viewportSize * u.surfaceScale);
+    float radius = max(1.0f, u.particleRadius * px * u.surfaceScale);
+    float band = max(radius * 2, 0.009f * px * u.surfaceScale);
+    float lod = max(0.0f, log2(band) - 0.65f);
+    float2 fine = densitySlope(field, uv, texel * radius * 0.8f, max(0.0f, lod - 1.85f));
+    float2 broad = densitySlope(field, uv, texel * band * 1.8f, lod + 0.75f);
+    float2 slope = fine * 0.84f + broad * 0.59f;
+    float edge = saturate(length(slope));
+    float2 outward = slope * rsqrt(max(dot(slope,slope), 1e-6f));
+    float2 warp = outward * edge * u.refractStrength * float2(u.viewportSize.y / u.viewportSize.x, 1);
+
+    // Estimate the optical path to the illuminated surface at several scales.
+    // Empty space above a broken wave lets more light through than a deep pool.
+    float2 ray = float2(-0.23f, -1) * px / u.viewportSize;
+    float depth = 0;
+    for (int j = 0; j < 7; ++j) {
+        float h = 0.014f * exp2(float(j) * 1.09f);
+        float2 at = uv + h * ray;
+        float level = max(0.0f, log2(h * px * u.surfaceScale) - 1.5f);
+        depth += saturate(fieldAt(field, at, level)) * h * 0.58f * saturate(at.y * 50);
+    }
+    float body = smoothstep(0.24f, 0.9f, fieldAt(field, uv, lod + 0.6f));
+    float thickness = (0.12f * body + depth) * smoothstep(0.15f, 0.87f, density);
+    float3 transmission = exp(-float3(6.2, 2.65, 1.35) * thickness);
+    float3 deep = float3(0.008f,0.103f,0.23f);
+    float3 lit = float3(0.23f,0.88f,0.99f);
+    float3 color = mix(deep, lit, transmission);
+    // Sample a blurred interface along the light ray. Adjacent refracted
+    // rays gather or spread depending on the curvature overhead.
+    float2 surfaceUV = uv + ray * min(depth * 1.34f, 1.4f);
+    float focusBand = max(band * 3, px * u.surfaceScale * 0.046f);
+    float2 lens = texel * focusBand;
+    float surfaceLOD = log2(max(1.0f, focusBand));
+    float left = fieldAt(field, surfaceUV - float2(lens.x, 0), surfaceLOD);
+    float middle = fieldAt(field, surfaceUV, surfaceLOD);
+    float right = fieldAt(field, surfaceUV + float2(lens.x, 0), surfaceLOD);
+    float lensPower = saturate(depth * 4) * saturate(u.refractStrength * 12);
+    float focus = clamp(2 * middle - left - right, -0.28f, 0.28f) * lensPower;
+    color *= 1 + 0.48f * focus;
+    float2 causticUV = world + float2(warp.x, -warp.y) * 0.8f;
+    causticUV.x += (right - left) * 0.12f * lensPower;
+    float beam = causticUV.x * 5.4f - causticUV.y * 1.2f;
+    float caustic = waterNoise(float2(beam, u.time * 0.35f + causticUV.y * 0.55f))
+                  + 0.42f * waterNoise(float2(beam * 2.3f, u.time * -0.45f + causticUV.y));
+    float glow = u.sssIntensity;
+    color *= 0.87f + 0.19f * caustic;
+    color += float3(0.01f,0.12f,0.13f) * glow * smoothstep(0.84f, 1.4f, caustic) * body;
+    float refracted = fieldAt(field, uv + warp, lod);
+    color = mix(color, environment(uv + warp), 0.32f * edge * (1 - saturate(refracted)));
+    if (u.showGrid) {
+        float2 bent = cell + float2(warp.x, -warp.y) * u.viewportSize * cellPixel;
+        color += gridLines(bent, cellPixel) * float3(0.025f, 0.085f, 0.105f);
+    }
+
+    // Two soft-box reflections and grazing light on the curved meniscus.
+    float light = saturate(dot(outward, float2(-0.39f,-0.921f)));
+    float back = saturate(dot(outward, float2(0.69f,0.724f)));
+    float edgeLight = edge * (0.08f + 0.54f * pow(light, 7.0f) + 0.27f * pow(back, 12.0f));
+    float3 normal = normalize(float3(slope * 1.6f, 0.3f + 0.7f * body));
+    float3 reflected = reflect(float3(0, 0, -1), normal);
+    float strip = 1 - smoothstep(0.025f, 0.12f, abs(reflected.y + 0.79f));
+    edgeLight += strip * smoothstep(0.12f, 0.64f, edge) * 0.40f;
+    float rim = 1 - smoothstep(0.24f, 0.49f, density);
+    float fresnel = pow(1 - saturate(density * 0.94f), 3.0f);
+    color = mix(color, float3(0.018f,0.19f,0.35f), 0.53f * edge * smoothstep(0.42f,0.78f,density));
+    color += float3(0.86f,0.99f,1) * (edgeLight * (0.4f + glow * 0.6f) + 0.36f * rim + 0.32f * fresnel);
+
+    float3 channels = saturate(state.gba / max(0.08f, density));
+    if (channels.x + channels.y > 0.001f) {
+        float grain = waterHash(floor(causticUV * 245));
+        float texture = waterNoise(causticUV * 105);
+        float froth = saturate(channels.x * (0.58f + texture * 1.25f + grain * 0.42f));
+        color = mix(color, float3(0.86f,0.97f,1), froth);
+        float3 frost = mix(float3(0.31f,0.69f,0.92f), float3(0.9f,1,1), texture * 0.7f + grain * 0.3f);
+        color = mix(color, frost, channels.y);
+    }
+    color = mix(color, float3(1,0.52f,0.21f), channels.z * 0.58f);
+    float contact = min(min(world.x, u.domainSize.x - world.x), min(world.y, u.domainSize.y - world.y));
+    color *= 0.73f + 0.27f * smoothstep(0.0f, 0.055f, contact);
+    color += (waterHash(position.xy) - 0.5f) / 255;
+    return float4(mix(bg, color, coverage), 1);
+}
+
+vertex Splat waterPointVertex(const device Particle *particles [[buffer(0)]], constant Uniforms &u [[buffer(1)]],
+                              uint id [[vertex_id]]) {
+    Particle p = particles[id];
+    if (u.renderMode != 0 && p.phase != 2) return {float4(-10,-10,0,1), 1, half4(0)};
+    float2 clip = waterClip(p.position, u);
+    float size = max(1.5f, 2 * u.particleRadius * worldToPixels(u));
+    float3 color = mix(float3(0.07,0.43,0.95), float3(0.18,0.93,1), saturate(length(p.velocity) * 0.28f));
+    color = mix(color, float3(0.94,0.99,1), p.foam);
+    if (p.phase == 1) color = float3(0.67f,0.9f,1);
+    if (p.phase == 2) {
+        size = clamp(size * (4.5f + p.seed * 4), 5.0f, 72.0f);
+        color = float3(0.78f,0.91f,1);
+    }
+    return {float4(clip, 0, 1), size, half4(half3(color), p.phase == 2 ? 0.078h : 1.0h)};
+}
+
+fragment half4 waterPointFragment(Splat in [[stage_in]], float2 coord [[point_coord]]) {
+    half r = length(half2(coord - 0.5f)) * 2;
+    half alpha = in.field.a < 0.2h ? pow(saturate(1-r*r), 3.0h) : 1 - smoothstep(0.8h, 1.0h, r);
+    return half4(in.field.rgb, in.field.a * alpha);
+}
+
+struct Brush {
+    float4 position [[position]];
+    float2 local;
+};
+vertex Brush waterBrushVertex(constant Uniforms &u [[buffer(1)]], uint id [[vertex_id]]) {
+    float2 local = float2(id & 1, id / 2) * 2.4f - 1.2f;
+    return {float4(waterClip(u.obstaclePos + local * u.obstacleRadius, u), 0, 1), local};
+}
+
+fragment float4 waterBrushFragment(Brush in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
+    constexpr float3 colors[6] = {
+        {1,0.61,0.27}, {0.78,0.43,1}, {1,0.85,0.22}, {0.14,0.8,1}, {0.6,1,0.96}, {1,0.34,0.11}
+    };
+    float r = length(in.local);
+    float3 tint = colors[clamp(u.interactionMode,0,5)];
+    float aa = 1 / (u.obstacleRadius * worldToPixels(u));
+    if (u.interactionMode == 0) {
+        float3 normal = float3(in.local, sqrt(saturate(1-r*r)));
+        float light = saturate(dot(normal, float3(-0.44,0.6,0.67)));
+        float spec = pow(saturate(dot(normal, normalize(float3(-0.29,0.39,1)))), 74.0f);
+        return float4(tint * (0.39f + light * 0.61f) + spec + 0.28f * pow(r,6.0f), 1 - smoothstep(1-aa,1+aa,r));
+    }
+    float ring = 1 - smoothstep(aa, 2.1f * aa, abs(r-1));
+    float tick = 1 - smoothstep(aa, aa*2, abs(r-0.085f));
+    return float4(tint, 0.96f * ring + 0.68f * tick + 0.13f * saturate(1 - r*r));
 }

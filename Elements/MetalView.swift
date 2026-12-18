@@ -57,11 +57,15 @@ struct MetalView: ViewRepresentable {
     var showUI: Bool
     var isDrawerOpen: Bool
     var isEditing: Bool
+    #if os(iOS)
     var onInteractionStart: () -> Void
     var onInteractionEnd: () -> Void
+    #endif
     var onDoubleTap: () -> Void
 
     #if os(macOS)
+    var excludedControls: [String: CGRect] = [:]
+
     func makeNSView(context: Context) -> InteractiveMTKView {
         setupView()
     }
@@ -160,10 +164,10 @@ struct MetalView: ViewRepresentable {
         view.isDrawerOpen = isDrawerOpen
         view.isEditing = isEditing
         #if os(macOS)
-        view.onInteractionStart = onInteractionStart
-        view.onInteractionEnd = onInteractionEnd
         view.onDoubleTap = onDoubleTap
-        view.enableSteering(engine.settings.useGyro && !isDrawerOpen && !isEditing)
+        view.excludedControls = excludedControls
+        view.enableSteering(engine.settings.useGyro && !isEditing)
+        view.refreshBrushPreview()
         #endif
     }
 
@@ -187,7 +191,10 @@ final class InteractiveMTKView: MTKView {
 
     var canUseTool: Bool {
         guard let engine else { return false }
-        return !isDrawerOpen && !isEditing && !engine.isPaused && engine.settings.timeScale > 0
+        #if os(iOS)
+        guard !isDrawerOpen else { return false }
+        #endif
+        return !isEditing && !engine.isPaused && engine.settings.timeScale > 0
     }
 
     func unitPoint(_ point: CGPoint) -> SIMD2<Float> {
@@ -201,12 +208,14 @@ final class InteractiveMTKView: MTKView {
     }
 
     #if os(macOS)
-    var onInteractionStart: (() -> Void)?
-    var onInteractionEnd: (() -> Void)?
+    var excludedControls: [String: CGRect] = [:]
     var onDoubleTap: (() -> Void)?
     private var usingTool = false
     private var lastPan: SIMD2<Float>?
     private var steering = false
+    private var tracking: NSTrackingArea?
+    private var hoverPoint: CGPoint?
+    private let previewRing = CALayer()
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -221,22 +230,73 @@ final class InteractiveMTKView: MTKView {
         if steering { window?.makeFirstResponder(self) }
     }
 
+    private func topLeft(_ point: CGPoint) -> CGPoint {
+        isFlipped ? point : CGPoint(x: point.x, y: bounds.height - point.y)
+    }
+
+    private func overControls(_ point: CGPoint) -> Bool {
+        showUI && excludedControls.values.contains { $0.contains(topLeft(point)) }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isDrawerOpen, !isEditing else { return nil }
-        if showUI {
-            let local = convert(point, from: superview)
-            let y = isFlipped ? local.y : bounds.height - local.y
-            if y < 90 || (y > bounds.height - 76 && abs(local.x - bounds.midX) < 295) {
-                return nil
-            }
-        }
+        guard !isEditing, !overControls(convert(point, from: superview)) else { return nil }
         return super.hitTest(point)
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseMoved(with event: NSEvent) {
+        hoverPoint = convert(event.locationInWindow, from: nil)
+        refreshBrushPreview()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoverPoint = nil
+        refreshBrushPreview()
+    }
+
+    // A lightweight layer follows the cursor without changing the solver's
+    // contact point or publishing a SwiftUI update for every mouse movement.
+    func refreshBrushPreview() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let engine, let point = hoverPoint, showUI, canUseTool,
+              !usingTool, lastPan == nil, bounds.contains(point), !overControls(point) else {
+            previewRing.isHidden = true
+            return
+        }
+        if previewRing.superlayer == nil {
+            previewRing.name = "Water brush preview"
+            previewRing.borderWidth = 1.25
+            previewRing.shadowColor = NSColor.black.cgColor
+            previewRing.shadowOpacity = 0.7
+            previewRing.shadowRadius = 2
+            previewRing.shadowOffset = .zero
+            layer?.addSublayer(previewRing)
+        }
+        let tool = waterInteractionOptions.first { $0.id == engine.settings.interactionMode }
+        let camera = engine.waterViewport
+        let radius = bounds.height * CGFloat(engine.brushRadius * camera.zoom / camera.domain.y)
+        let world = camera.worldPoint(unitPoint(topLeft(point)))
+        let center = camera.unitPoint(engine.brushCenter(world))
+        previewRing.position = topLeft(CGPoint(x: CGFloat(center.x) * bounds.width, y: CGFloat(center.y) * bounds.height))
+        previewRing.bounds = CGRect(x: 0, y: 0, width: 2 * radius, height: 2 * radius)
+        previewRing.cornerRadius = radius
+        previewRing.borderColor = NSColor(tool?.color ?? .white).withAlphaComponent(0.78).cgColor
+        previewRing.isHidden = false
+    }
+
     private func pointer(_ event: NSEvent) -> SIMD2<Float> {
-        var point = convert(event.locationInWindow, from: nil)
-        if !isFlipped { point.y = bounds.height - point.y }
-        return unitPoint(point)
+        unitPoint(topLeft(convert(event.locationInWindow, from: nil)))
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -247,7 +307,7 @@ final class InteractiveMTKView: MTKView {
         }
         guard canUseTool else { return }
         usingTool = true
-        onInteractionStart?()
+        refreshBrushPreview()
         useTool(at: pointer(event), reset: true)
     }
 
@@ -258,13 +318,13 @@ final class InteractiveMTKView: MTKView {
 
     override func mouseUp(with event: NSEvent) {
         endTool()
+        mouseMoved(with: event)
     }
 
     private func endTool() {
         guard usingTool else { return }
         usingTool = false
         engine?.hideObstacle()
-        onInteractionEnd?()
     }
 
     override func resignFirstResponder() -> Bool {
@@ -275,6 +335,7 @@ final class InteractiveMTKView: MTKView {
 
     override func rightMouseDown(with event: NSEvent) {
         lastPan = pointer(event)
+        refreshBrushPreview()
     }
 
     override func rightMouseDragged(with event: NSEvent) {
@@ -286,6 +347,7 @@ final class InteractiveMTKView: MTKView {
 
     override func rightMouseUp(with event: NSEvent) {
         lastPan = nil
+        mouseMoved(with: event)
     }
 
     override func magnify(with event: NSEvent) {
