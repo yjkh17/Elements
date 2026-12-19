@@ -16,6 +16,7 @@ private enum WaterPressure {
             for i in 0..<5 {
                 try engine.checkProjection(movingBody: false, iteration: i)
             }
+            try engine.checkLocalRelaxation()
             engine.resetToHexagonalPool()
             engine.setObstacle(x: 2.25, y: 1.2, reset: true)
             engine.uniforms.obstacleVel = SIMD2(1.25, -0.75)
@@ -26,6 +27,53 @@ private enum WaterPressure {
 }
 
 extension WaterSimulationEngine {
+    // Reuse actual coarse equations, with a one-cell halo. An odd width puts
+    // the final red or black lane outside the domain on alternating rows.
+    fileprivate func checkLocalRelaxation() throws {
+        guard let level = levels.first(where: { $0.localBytes > 0 && $0.size.x % 2 == 1 }) else {
+            preconditionFailure("Expected an odd-width coarse grid that fits one threadgroup")
+        }
+        var size = level.size
+        var sweeps: UInt32 = 8
+        let command = commandQueue.makeCommandBuffer()!
+        let copy = command.makeBlitCommandEncoder()!
+        func snapshot() -> MTLBuffer {
+            let result = device.makeBuffer(length: level.pressure.length, options: .storageModeShared)!
+            copy.copy(from: level.pressure, sourceOffset: 0, to: result, destinationOffset: 0, size: result.length)
+            return result
+        }
+        let reference = snapshot(), local = snapshot()
+        copy.endEncoding()
+        let encoder = command.makeComputeCommandEncoder()!
+        encoder.setBytes(&size, length: 8, index: 0)
+        encoder.setBuffer(level.equations, offset: 0, index: 1)
+        encoder.setBuffer(reference, offset: 0, index: 2)
+        encoder.setComputePipelineState(gpu.relax)
+        for pass in 0..<(2 * sweeps) {
+            var parity = pass % 2
+            encoder.setBytes(&parity, length: 4, index: 3)
+            encoder.dispatchThreads(MTLSize(width: Int((size.x + 1) / 2), height: Int(size.y), depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
+        }
+        encoder.setComputePipelineState(gpu.relaxLocal)
+        encoder.setBuffer(local, offset: 0, index: 2)
+        encoder.setBytes(&sweeps, length: 4, index: 3)
+        encoder.setThreadgroupMemoryLength(level.localBytes, index: 0)
+        encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: level.pairCount, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        if let error = command.error { throw error }
+        let a = reference.contents().assumingMemoryBound(to: Float.self)
+        let b = local.contents().assumingMemoryBound(to: Float.self)
+        defer { withExtendedLifetime((reference, local)) {} }
+        for i in 0..<level.paddedCount {
+            precondition(abs(a[i] - b[i]) <= 1e-6 * max(1, abs(a[i])), "Pressure mismatch at cell \(i)")
+        }
+        print(settings.qualityMode.title, "local pressure matched serial passes", size.x, size.y)
+    }
+
     fileprivate func checkProjection(movingBody: Bool, iteration: Int) throws {
         var step = uniforms
         step.dt /= Float(subSteps)

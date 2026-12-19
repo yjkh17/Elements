@@ -21,10 +21,10 @@ struct WaterViewport {
         (worldPoint - domain * 0.5 - offset) * zoom / domain * SIMD2(1, -1) + 0.5
     }
 
-    mutating func magnify(by factor: Float, around anchor: SIMD2<Float>) {
+    mutating func magnify(by factor: Float, around anchor: SIMD2<Float>, movingTo destination: SIMD2<Float>? = nil) {
         let fixedPoint = worldPoint(anchor)
         zoom = min(max(zoom * factor, 1), 10)
-        offset += fixedPoint - worldPoint(anchor)
+        offset += fixedPoint - worldPoint(destination ?? anchor)
         constrain()
     }
 
@@ -57,15 +57,10 @@ struct MetalView: ViewRepresentable {
     var showUI: Bool
     var isDrawerOpen: Bool
     var isEditing: Bool
-    #if os(iOS)
-    var onInteractionStart: () -> Void
-    var onInteractionEnd: () -> Void
-    #endif
     var onDoubleTap: () -> Void
-
-    #if os(macOS)
     var excludedControls: [String: CGRect] = [:]
 
+    #if os(macOS)
     func makeNSView(context: Context) -> InteractiveMTKView {
         setupView()
     }
@@ -76,85 +71,17 @@ struct MetalView: ViewRepresentable {
     #elseif os(iOS)
     func makeUIView(context: Context) -> InteractiveMTKView {
         let view = setupView()
-        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
-        pan.maximumNumberOfTouches = 2
-        pan.delegate = context.coordinator
-        view.addGestureRecognizer(pan)
-
-        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
-        pinch.delegate = context.coordinator
-        view.addGestureRecognizer(pinch)
-
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        view.addGestureRecognizer(doubleTap)
+        view.isMultipleTouchEnabled = true
         return view
     }
 
     func updateUIView(_ view: InteractiveMTKView, context: Context) {
         configure(view)
-        context.coordinator.parent = self
+        view.validateStroke()
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var parent: MetalView
-        private var usingTool = false
-
-        init(parent: MetalView) {
-            self.parent = parent
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            true
-        }
-
-        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-            parent.onDoubleTap()
-        }
-
-        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-            guard let view = gesture.view as? InteractiveMTKView else { return }
-            if gesture.state == .began {
-                endTool()
-                parent.onInteractionStart()
-            }
-            if gesture.state == .began || gesture.state == .changed {
-                let point = view.unitPoint(gesture.location(in: view))
-                parent.engine.waterViewport.magnify(by: Float(gesture.scale), around: point)
-                gesture.scale = 1
-            } else {
-                parent.onInteractionEnd()
-            }
-        }
-
-        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
-            guard let view = gesture.view as? InteractiveMTKView else { return }
-            guard gesture.state == .began || gesture.state == .changed else {
-                endTool()
-                return
-            }
-            let translation = gesture.translation(in: view)
-            gesture.setTranslation(.zero, in: view)
-            if gesture.numberOfTouches == 2 {
-                endTool()
-                parent.engine.waterViewport.pan(by: view.unitPoint(translation))
-            } else if view.canUseTool && (gesture.state == .began || usingTool) {
-                if !usingTool { parent.onInteractionStart() }
-                view.useTool(at: view.unitPoint(gesture.location(in: view)), reset: !usingTool)
-                usingTool = true
-            }
-        }
-
-        private func endTool() {
-            guard usingTool else { return }
-            usingTool = false
-            parent.engine.hideObstacle()
-            parent.onInteractionEnd()
-        }
+    static func dismantleUIView(_ view: InteractiveMTKView, coordinator: ()) {
+        view.cancelStroke()
     }
     #endif
 
@@ -163,9 +90,9 @@ struct MetalView: ViewRepresentable {
         view.showUI = showUI
         view.isDrawerOpen = isDrawerOpen
         view.isEditing = isEditing
-        #if os(macOS)
         view.onDoubleTap = onDoubleTap
         view.excludedControls = excludedControls
+        #if os(macOS)
         view.enableSteering(engine.settings.useGyro && !isEditing)
         view.refreshBrushPreview()
         #endif
@@ -188,13 +115,15 @@ final class InteractiveMTKView: MTKView {
     var showUI = true
     var isDrawerOpen = false
     var isEditing = false
+    var excludedControls: [String: CGRect] = [:]
+    var onDoubleTap: (() -> Void)?
 
     var canUseTool: Bool {
-        guard let engine else { return false }
-        #if os(iOS)
-        guard !isDrawerOpen else { return false }
+        guard let engine, !isEditing else { return false }
+        #if os(macOS)
+        if engine.settings.interactionMode == WaterInteractionOption.terrain.id { return true }
         #endif
-        return !isEditing && !engine.isPaused && engine.settings.timeScale > 0
+        return !engine.isPaused && engine.settings.timeScale > 0
     }
 
     func unitPoint(_ point: CGPoint) -> SIMD2<Float> {
@@ -204,13 +133,16 @@ final class InteractiveMTKView: MTKView {
     func useTool(at unit: SIMD2<Float>, reset: Bool) {
         guard let engine else { return }
         let world = engine.waterViewport.worldPoint(simd_clamp(unit, .zero, .one))
+        #if os(macOS)
+        engine.setObstacle(x: world.x, y: world.y, reset: reset, invertTerrain: optionHeld)
+        #else
         engine.setObstacle(x: world.x, y: world.y, reset: reset)
+        #endif
     }
 
     #if os(macOS)
-    var excludedControls: [String: CGRect] = [:]
-    var onDoubleTap: (() -> Void)?
     private var usingTool = false
+    private var optionHeld = false
     private var lastPan: SIMD2<Float>?
     private var steering = false
     private var tracking: NSTrackingArea?
@@ -254,8 +186,15 @@ final class InteractiveMTKView: MTKView {
 
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseMoved(with event: NSEvent) {
+        optionHeld = event.modifierFlags.contains(.option)
         hoverPoint = convert(event.locationInWindow, from: nil)
         refreshBrushPreview()
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        optionHeld = event.modifierFlags.contains(.option)
+        refreshBrushPreview()
+        super.flagsChanged(with: event)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -291,7 +230,9 @@ final class InteractiveMTKView: MTKView {
         previewRing.position = topLeft(CGPoint(x: CGFloat(center.x) * bounds.width, y: CGFloat(center.y) * bounds.height))
         previewRing.bounds = CGRect(x: 0, y: 0, width: 2 * radius, height: 2 * radius)
         previewRing.cornerRadius = radius
-        previewRing.borderColor = NSColor(tool?.color ?? .white).withAlphaComponent(0.78).cgColor
+        let carving = tool?.id == WaterInteractionOption.terrain.id && (engine.settings.terrainCarve != optionHeld)
+        let color = carving ? Color.waterCarve : (tool?.color ?? .white)
+        previewRing.borderColor = NSColor(color).withAlphaComponent(0.78).cgColor
         previewRing.isHidden = false
     }
 
@@ -307,12 +248,14 @@ final class InteractiveMTKView: MTKView {
         }
         guard canUseTool else { return }
         usingTool = true
+        optionHeld = event.modifierFlags.contains(.option)
         refreshBrushPreview()
         useTool(at: pointer(event), reset: true)
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard usingTool, canUseTool else { return }
+        optionHeld = event.modifierFlags.contains(.option)
         useTool(at: pointer(event), reset: false)
     }
 
@@ -383,10 +326,109 @@ final class InteractiveMTKView: MTKView {
         engine.macOSKeyGravity = gravity * (25 / max(length(gravity), 25))
     }
     #elseif os(iOS)
+    private enum Stroke {
+        case idle
+        case waiting(CGPoint)
+        case drawing(Int)
+    }
+
+    private var stroke: Stroke = .idle
+    private var holdTask: Task<Void, Never>?
+    private var previousPair: (center: SIMD2<Float>, span: CGFloat)?
+
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        if isDrawerOpen || isEditing { return false }
-        if showUI && (point.y <= 100 || point.y >= bounds.height - 85) { return false }
+        guard !isEditing else { return false }
+        if showUI && excludedControls.values.contains(where: { $0.contains(point) }) { return false }
         return super.point(inside: point, with: event)
+    }
+
+    // Read the whole contact set so a second finger ends a stroke immediately,
+    // even before either finger travels far enough to recognize a pinch.
+    private func canvasPoints(_ touches: Set<UITouch>, _ event: UIEvent?) -> [CGPoint] {
+        (event?.touches(for: self) ?? touches).compactMap { touch in
+            guard touch.phase != .ended && touch.phase != .cancelled else { return nil }
+            return touch.location(in: self)
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        updateGesture(canvasPoints(touches, event), phase: .began)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        updateGesture(canvasPoints(touches, event), phase: .moved)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        updateGesture(canvasPoints(touches, event), phase: .ended, tapCount: touches.first?.tapCount ?? 0)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        updateGesture([], phase: .cancelled)
+    }
+
+    func updateGesture(_ points: [CGPoint], phase: UITouch.Phase, tapCount: Int = 0) {
+        guard !isEditing, phase != .cancelled else {
+            previousPair = nil
+            cancelStroke()
+            return
+        }
+        if points.count == 2 {
+            cancelStroke()
+            let a = points[0], b = points[1]
+            let center = unitPoint(CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2))
+            let span = max(8, hypot(a.x - b.x, a.y - b.y))
+            if phase == .moved, let old = previousPair {
+                // Apply pan and zoom together, preserving the water under the midpoint.
+                engine?.waterViewport.magnify(by: Float(span / old.span), around: old.center, movingTo: center)
+            }
+            previousPair = (center, span)
+            return
+        }
+
+        previousPair = nil
+        if phase == .ended || points.count != 1 {
+            if phase == .ended, points.isEmpty, tapCount == 2, case .waiting = stroke {
+                onDoubleTap?()
+            }
+            cancelStroke()
+            return
+        }
+
+        let point = points[0]
+        if phase == .began {
+            stroke = .waiting(point)
+            // Let quick taps pass through without pouring water or pushing it.
+            holdTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard !Task.isCancelled, let self, case .waiting = self.stroke else { return }
+                self.beginStroke(at: point)
+            }
+        } else if case let .waiting(origin) = stroke {
+            if hypot(point.x - origin.x, point.y - origin.y) >= 5 { beginStroke(at: point) }
+        } else if case .drawing = stroke, canUseTool {
+            useTool(at: unitPoint(point), reset: false)
+        }
+        // An idle finger left behind by a pinch never becomes a brush.
+    }
+
+    private func beginStroke(at point: CGPoint) {
+        guard let engine, canUseTool else { return }
+        stroke = .drawing(engine.settings.interactionMode)
+        useTool(at: unitPoint(point), reset: true)
+    }
+
+    fileprivate func validateStroke() {
+        if case let .drawing(mode) = stroke, !canUseTool || mode != engine?.settings.interactionMode {
+            cancelStroke()
+        }
+    }
+
+    fileprivate func cancelStroke() {
+        holdTask?.cancel()
+        holdTask = nil
+        if case .drawing = stroke { engine?.hideObstacle() }
+        stroke = .idle
     }
     #endif
 }

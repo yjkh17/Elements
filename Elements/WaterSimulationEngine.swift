@@ -3,6 +3,7 @@ import Combine
 import MetalKit
 #if os(iOS)
 import CoreMotion
+import UIKit
 #endif
 
 // GPU layouts shared with Shaders.metal. Seed and foam move with each particle.
@@ -10,9 +11,14 @@ struct Particle {
     var position: SIMD2<Float>
     var velocity: SIMD2<Float> = .zero
     var heat: Float = 20
-    var foam: Float = 0
-    var phase: Float = 0 // phase: 0 liquid, 1 ice, 2 vapor
+    var foam: Float = 0 // Foam in water, floe index in ice, growth in bubbles.
+    var phase: Float = 0 // 0 liquid, 1 ice, 2 steam, 3 submerged bubble
     var seed: Float = 0
+}
+
+struct SandGrain {
+    var position, velocity: SIMD2<Float>
+    var radius, seed, wetness, support: Float
 }
 
 struct Uniforms {
@@ -54,6 +60,16 @@ struct Uniforms {
     var warmStart: Float = 0
     var surfaceScale: Float = 1
     var sampleSpeed: UInt32 = 0
+    var sandCount: UInt32 = 0
+    let sandBinSide: UInt32 = 128 // Power of two for the wrapped contact grid.
+    var sandFriction: Float = 0.65
+    var terrainCount: UInt32 = 0
+    var erosionRate: Float = 1
+    var terrainCarve: Int32 = 0
+    var showTemperature: Int32 = 0
+    var heatGrid = SIMD2<UInt32>.zero
+    var tracksIce: UInt32 = 0
+    var sandDiameter: Float { 2 * visualParticleRadius }
 }
 enum RenderMode: Int, CaseIterable, Identifiable {
     case defaultView = 0
@@ -88,19 +104,14 @@ enum WaterPreset: String, CaseIterable, Identifiable {
 
 
 struct SettingsState: Equatable {
-    #if os(macOS)
     static let brushRange: ClosedRange<Float> = 0.3...2.5
     var brushScale: Float = 1
-    #endif
     var preset: WaterPreset = .dynamic
-    #if os(macOS)
     var renderMode: RenderMode = .liquid
-    #else
-    var renderMode: RenderMode = .defaultView
-    #endif
     var pixelSize: Float = 2.0
     var surfaceTension: Float = 0.0
     var showGrid: Bool = false
+    var showTemperature: Bool = false
     var useGravity: Bool = true
     var useGyro: Bool = false // Tilt-to-Steer
     var useHydrogenMod: Bool = false
@@ -108,6 +119,10 @@ struct SettingsState: Equatable {
     var refractStrength: Float = 0.05
     var sssIntensity: Float = 0.8
     var interactionMode: Int = 0
+    var sandRate: Float = 1
+    var sandFriction: Float = 0.65
+    var terrainCarve = false
+    var erosionRate: Float = 1
     var compensateDrift: Bool = true
     var separateParticles: Bool = true
     var volumeExpansion: Float = 1.0 // 1.0 is default, up to 4.0
@@ -126,27 +141,52 @@ struct EmitUniforms {
 }
 
 private struct WaterPipelines {
-    let clear, scatter, forces, divergence, relax, restrict, prolong, project: MTLComputePipelineState
-    let advect, separate, emit, shake, resize: MTLComputePipelineState
-    let surface, composite, points, brush: MTLRenderPipelineState
+    let clear, scatter, forces, divergence, relax, relaxLocal, restrict, prolong, project: MTLComputePipelineState
+    let heatClear, heatDeposit, heatExchange, iceLevels, iceSpan, iceConnect, iceGather: MTLComputePipelineState
+    let advect, separate, separateBonded, emit, shake, resize: MTLComputePipelineState
+    let sandEmit, sandClear, sandPredict, sandReact, sandRelax, sandFinish: MTLComputePipelineState
+    let sandShake, sandResize: MTLComputePipelineState
+    let terrainPaint, terrainExchange, terrainTransport, terrainResolve: MTLComputePipelineState
+    let surface, composite, points, brush, sand, sandSurface: MTLRenderPipelineState
 
     init(_ context: MetalContext) {
         func compute(_ name: String) -> MTLComputePipelineState {
             try! context.device.makeComputePipelineState(function: context.library.makeFunction(name: name)!)
         }
+        heatClear = compute("waterHeatClear")
+        heatDeposit = compute("waterHeatDeposit")
+        heatExchange = compute("waterHeatExchange")
+        iceLevels = compute("waterIceLevels")
+        iceSpan = compute("waterIceSpan")
+        iceConnect = compute("waterIceConnect")
+        iceGather = compute("waterIceGather")
         clear = compute("waterClear")
         scatter = compute("waterScatter")
         forces = compute("waterForces")
         divergence = compute("waterDivergence")
         relax = compute("waterRelax")
+        relaxLocal = compute("waterRelaxLocal")
         restrict = compute("waterRestrict")
         prolong = compute("waterProlong")
         project = compute("waterProject")
         advect = compute("waterAdvect")
         separate = compute("waterSeparate")
+        separateBonded = compute("waterSeparateBonded")
         emit = compute("emitParticles")
         shake = compute("shakeParticles")
         resize = compute("waterResize")
+        sandEmit = compute("waterSandEmit")
+        sandClear = compute("waterSandClear")
+        sandPredict = compute("waterSandPredict")
+        sandReact = compute("waterSandReact")
+        sandRelax = compute("waterSandRelax")
+        sandFinish = compute("waterSandFinish")
+        sandShake = compute("waterSandShake")
+        sandResize = compute("waterSandResize")
+        terrainPaint = compute("waterTerrainPaint")
+        terrainExchange = compute("waterTerrainExchange")
+        terrainTransport = compute("waterTerrainTransport")
+        terrainResolve = compute("waterTerrainResolve")
 
         func render(_ vertex: String, _ fragment: String, additive: Bool = false) -> MTLRenderPipelineState {
             let descriptor = MTLRenderPipelineDescriptor()
@@ -165,18 +205,47 @@ private struct WaterPipelines {
         composite = render("waterScreenVertex", "waterComposite")
         points = render("waterPointVertex", "waterPointFragment")
         brush = render("waterBrushVertex", "waterBrushFragment")
+        sand = render("waterSandVertex", "waterSandFragment")
+        sandSurface = render("waterSandSplatVertex", "waterSplatFragment", additive: true)
+    }
+}
+
+// Allocate the granular solver only on the first pour. The contact hash
+// stays bounded even for a million particles in a small starting region.
+private struct SandStorage {
+    let grains, next, predicted, scratch, heads: MTLBuffer
+    var deposits: MTLBuffer
+
+    init(device: MTLDevice, capacity: Int, bins: Int, cells: Int) {
+        func buffer(_ bytes: Int) -> MTLBuffer {
+            device.makeBuffer(length: bytes, options: .storageModePrivate)!
+        }
+        grains = buffer(capacity * MemoryLayout<SandGrain>.stride)
+        next = buffer(capacity * 4)
+        predicted = buffer(capacity * 8)
+        scratch = buffer(capacity * 8)
+        heads = buffer(bins * 4)
+        deposits = buffer(cells * 12) // SandDeposit in Shaders.metal
     }
 }
 
 private struct PressureLevel {
     let size: SIMD2<UInt32>
     let equations, pressure: MTLBuffer
-    var count: Int { Int(size.x * size.y) }
     var paddedCount: Int { Int((size.x + 2) * (size.y + 2)) }
+    let pairCount: Int
+    let localBytes: Int
 
-    init(device: MTLDevice, size: SIMD2<UInt32>) {
+    init(device: MTLDevice, size: SIMD2<UInt32>, localSolver: MTLComputePipelineState) {
         self.size = size
         let cells = Int((size.x + 2) * (size.y + 2))
+        // A barrier only synchronizes one threadgroup. The entire grid, including
+        // its boundary cells, must fit for the local solver to be safe.
+        pairCount = Int((size.x + 1) / 2 * size.y)
+        let bytes = (cells * MemoryLayout<Float>.stride + 15) & ~15
+        let fits = pairCount <= localSolver.maxTotalThreadsPerThreadgroup
+            && bytes + localSolver.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength
+        localBytes = fits ? bytes : 0
         equations = device.makeBuffer(length: cells * 16, options: .storageModePrivate)!
         pressure = device.makeBuffer(length: cells * 4, options: .storageModePrivate)!
     }
@@ -196,6 +265,26 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     let commandQueue: MTLCommandQueue
     private let gpu: WaterPipelines
     private(set) var particleBuffer: MTLBuffer?
+    // Per particle: normalized ice reference position, latent heat, strain.
+    // The heat grid and fracture buffers are only created on thermal activity.
+    private var thermalState, thermalCells, thermalFlux, iceState, iceLevels: MTLBuffer?
+    private static let iceStride = 16 * MemoryLayout<UInt32>.stride // IceState in Metal
+    private var initialTemperature: Float = 20
+    private var sand: SandStorage?
+    var sandBuffer: MTLBuffer? { sand?.grains }
+    var sandCount: Int { Int(uniforms.sandCount) }
+    private(set) var sandLimit = 8_192
+    private var binCount: Int { Int(uniforms.sandBinSide * uniforms.sandBinSide) }
+    // Each column stores height, suspended thickness, moisture and flow speed.
+    // Columns span the tank in normalized x, so resizing preserves the profile.
+    private(set) var terrainBuffer: MTLBuffer?
+    private var terrainScratch: MTLBuffer?
+    private struct TerrainStroke {
+        var start, end: SIMD2<Float>
+        var radius: Float
+        var carve: UInt32
+    }
+    private var terrainStrokes = [TerrainStroke]()
     private var neighbors, heads, grid, faces: MTLBuffer?
     private var levels = [PressureLevel]()
     private var surfaceTexture: MTLTexture?
@@ -215,7 +304,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     private var previousBrush: SIMD2<Float>?
     private var contact: SIMD2<Float>?
     private enum SpawnShape {
-        case box, random(UInt64), splash
+        case box, random(UInt64), splash, river
     }
     private var spawnShape = SpawnShape.box
     private var lastPerformanceUpdate = CACurrentMediaTime()
@@ -224,6 +313,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
     private var hasDrawableSize = false
     #if os(iOS)
     private let motionManager = CMMotionManager()
+    private var orientation: UIInterfaceOrientation = .portrait
     #endif
     var uniforms = Uniforms()
     @Published var settings = SettingsState()
@@ -250,10 +340,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         applyPreset(settings.preset)
         resetToHexagonalPool()
         #if os(iOS)
-        if motionManager.isAccelerometerAvailable {
-            motionManager.accelerometerUpdateInterval = 1 / 60
-            motionManager.startAccelerometerUpdates()
-        }
+        motionManager.accelerometerUpdateInterval = 1 / 60
         #endif
     }
 
@@ -282,13 +369,16 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         var levelSize = size
         levels.removeAll(keepingCapacity: true)
         while true {
-            levels.append(PressureLevel(device: device, size: levelSize))
+            levels.append(PressureLevel(device: device, size: levelSize, localSolver: gpu.relaxLocal))
             if min(levelSize.x, levelSize.y) <= 12 { break }
             levelSize = (levelSize &+ 1) / 2
         }
         let count = levels[0].paddedCount
         grid = device.makeBuffer(length: count * 24, options: .storageModePrivate)
         faces = device.makeBuffer(length: count * 16, options: .storageModePrivate)
+        if let deposits = sand?.deposits, deposits.length < count * 12 {
+            sand?.deposits = device.makeBuffer(length: count * 12, options: .storageModePrivate)!
+        }
     }
 
     // Grow geometrically while pouring. Copies and simulation use the same
@@ -304,6 +394,14 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
             let copy = command.makeBlitCommandEncoder()!
             copy.copy(from: particleBuffer, sourceOffset: 0, to: newBuffer, destinationOffset: 0,
                       size: Int(uniforms.numParticles) * stride)
+            if let thermalState {
+                let expanded = device.makeBuffer(length: capacity * MemoryLayout<SIMD4<Float>>.stride,
+                                                 options: .storageModePrivate)!
+                copy.copy(from: thermalState, sourceOffset: 0, to: expanded, destinationOffset: 0,
+                          size: thermalState.length)
+                copy.fill(buffer: expanded, range: thermalState.length..<expanded.length, value: 0)
+                self.thermalState = expanded
+            }
             copy.endEncoding()
         }
         particleBuffer = newBuffer
@@ -320,6 +418,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         let blit = command.makeBlitCommandEncoder()!
         blit.copy(from: staging, sourceOffset: 0, to: particleBuffer!, destinationOffset: 0, size: bytes)
         blit.endEncoding()
+        prepareThermalState(command, step: uniforms)
         command.commit()
         pausedFrameSettings = nil
         objectWillChange.send()
@@ -336,15 +435,27 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         case .balanced: sweeps = 2
         case .fast: sweeps = 1
         }
+        func dispatchGrid(_ width: UInt32, _ height: UInt32) {
+            encoder.dispatchThreads(MTLSize(width: Int(width), height: Int(height), depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
+        }
         func smooth(_ iterations: Int) {
-            encoder.setComputePipelineState(gpu.relax)
             encoder.setBuffer(fine.equations, offset: 0, index: 1)
             encoder.setBuffer(fine.pressure, offset: 0, index: 2)
-            let halfCount = Int((size.x + 1) / 2 * size.y)
+            if fine.localBytes > 0 {
+                var count = UInt32(iterations)
+                encoder.setComputePipelineState(gpu.relaxLocal)
+                encoder.setThreadgroupMemoryLength(fine.localBytes, index: 0)
+                encoder.setBytes(&count, length: 4, index: 3)
+                encoder.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: fine.pairCount, height: 1, depth: 1))
+                return
+            }
+            encoder.setComputePipelineState(gpu.relax)
             for pass in 0..<(iterations * 2) {
                 var color = UInt32(pass & 1)
                 encoder.setBytes(&color, length: 4, index: 3)
-                encoder.dispatchLinear(count: halfCount, pipeline: gpu.relax)
+                dispatchGrid((size.x + 1) / 2, size.y)
             }
         }
         encoder.setBytes(&size, length: 8, index: 0)
@@ -357,7 +468,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         encoder.setComputePipelineState(gpu.restrict)
         encoder.setBuffer(coarse.equations, offset: 0, index: 3)
         encoder.setBuffer(coarse.pressure, offset: 0, index: 4)
-        encoder.dispatchLinear(count: coarse.paddedCount, pipeline: gpu.restrict)
+        dispatchGrid(coarse.size.x + 2, coarse.size.y + 2)
         solvePressure(encoder, level: level + 1)
         encoder.setComputePipelineState(gpu.prolong)
         encoder.setBytes(&size, length: 8, index: 0)
@@ -365,11 +476,61 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         encoder.setBuffer(fine.pressure, offset: 0, index: 2)
         encoder.setBuffer(coarse.pressure, offset: 0, index: 3)
         encoder.setBuffer(coarse.equations, offset: 0, index: 4)
-        encoder.dispatchLinear(count: fine.count, pipeline: gpu.prolong)
+        dispatchGrid(size.x, size.y)
         smooth(sweeps)
     }
 
+    private func prepareThermalState(_ command: MTLCommandBuffer, step: Uniforms) {
+        guard let particleBuffer else { return }
+        let cold = step.temperature <= 1 || step.interactionMode == 4
+        let active = cold || step.temperature >= 99 || step.interactionMode == 5
+            || step.temperature != initialTemperature
+        guard active || thermalState != nil else { return }
+        let capacity = particleBuffer.length / MemoryLayout<Particle>.stride
+        if thermalState == nil {
+            let state = device.makeBuffer(length: capacity * MemoryLayout<SIMD4<Float>>.stride,
+                                          options: .storageModePrivate)!
+            let blit = command.makeBlitCommandEncoder()!
+            blit.fill(buffer: state, range: 0..<state.length, value: 0)
+            blit.endEncoding()
+            thermalState = state
+        }
+        // Keep conduction distances independent of particle count. Each heat
+        // cell stores a temperature sum, mass and ice mass plus a solid halo.
+        let size = heatResolution(step)
+        let cells = Int((size.x + 2) * (size.y + 2))
+        if (thermalCells?.length ?? 0) < cells * 12 {
+            thermalCells = device.makeBuffer(length: cells * 12, options: .storageModePrivate)!
+            thermalFlux = device.makeBuffer(length: cells * 16, options: .storageModePrivate)!
+        }
+        // Rebuilt each substep. A particle id can itself be a component root,
+        // so there is no fixed limit on the number of independent fragments.
+        if (cold || iceState != nil) && (iceState?.length ?? 0) < capacity * Self.iceStride {
+            let expanded = device.makeBuffer(length: capacity * Self.iceStride, options: .storageModePrivate)!
+            if let previous = iceState {
+                // Existing pieces use the preceding step's mass for collisions.
+                let copy = command.makeBlitCommandEncoder()!
+                copy.copy(from: previous, sourceOffset: 0, to: expanded, destinationOffset: 0, size: previous.length)
+                copy.endEncoding()
+            }
+            iceState = expanded
+        }
+        let levelBytes = Int(size.x + size.y + 2) * MemoryLayout<SIMD4<Float>>.stride
+        if iceState != nil && (iceLevels?.length ?? 0) < levelBytes {
+            iceLevels = device.makeBuffer(length: levelBytes, options: .storageModePrivate)!
+        }
+    }
+
+    private func heatResolution(_ step: Uniforms) -> SIMD2<UInt32> {
+        // Keep the same physical diffusion length across Mac particle counts.
+        // Only coarsen for grains wider than the normal thermal cells.
+        let side = max(0.035, step.visualParticleRadius * 2.5)
+        return SIMD2<UInt32>(max(4, UInt32((step.domainSize.x / side).rounded())),
+                             max(4, UInt32((step.domainSize.y / side).rounded())))
+    }
+
     private func integrate(_ command: MTLCommandBuffer, step: inout Uniforms) {
+        prepareThermalState(command, step: step)
         guard let encoder = command.makeComputeCommandEncoder(),
               let particles = particleBuffer, let grid, let faces, let heads, let neighbors else { return }
         encoder.label = "Water • FLIP and pressure projection"
@@ -384,17 +545,64 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         }
         step.warmStart = previousStep == step.dt ? 0.8 : 0
         previousStep = step.dt
+        step.heatGrid = thermalState == nil ? .zero : heatResolution(step)
+        step.tracksIce = iceState == nil ? 0 : 1
         encoder.setBytes(&step, length: MemoryLayout<Uniforms>.stride, index: 0)
-        run(gpu.clear, max(level.paddedCount, Int(step.binMask) + 1), grid, heads)
-        run(gpu.scatter, n, particles, grid)
+        // The power-of-two hash has at least 512 entries. Clear four per lane.
+        let headVectors = (Int(step.binMask) + 1) / 4
+        run(gpu.clear, max(level.paddedCount, headVectors), grid, heads, terrainBuffer ?? particles)
+        if let thermalCells, let thermalFlux {
+            let cells = Int((step.heatGrid.x + 2) * (step.heatGrid.y + 2))
+            run(gpu.heatClear, cells, thermalCells)
+            run(gpu.heatDeposit, n, particles, thermalCells, iceState ?? neighbors)
+            run(gpu.heatExchange, cells, thermalCells, thermalFlux)
+        }
+        run(gpu.scatter, n, particles, grid, thermalState ?? neighbors, thermalFlux ?? faces)
         run(gpu.forces, level.paddedCount, grid, faces)
-        run(gpu.divergence, level.paddedCount, grid, faces, level.equations, level.pressure)
+        if let sand, step.sandCount > 0 {
+            let count = Int(step.sandCount)
+            run(gpu.sandClear, max(binCount, level.paddedCount), sand.heads, sand.deposits)
+            run(gpu.sandPredict, count, sand.grains, sand.predicted, sand.heads, sand.next, grid, faces, sand.deposits)
+            run(gpu.sandReact, level.paddedCount, grid, faces, sand.deposits)
+            // Keep each Jacobi pass independent of thread scheduling.
+            var input = sand.predicted, output = sand.scratch
+            for _ in 0..<(settings.qualityMode == .fast ? 3 : 5) {
+                run(gpu.sandRelax, count, sand.grains, input, output, sand.heads, sand.next)
+                swap(&input, &output)
+            }
+            run(gpu.sandFinish, count, sand.grains, input)
+        }
+        // Metal requires a bound buffer even when sandCount disables the read.
+        let deposits = sand?.deposits ?? grid
+        run(gpu.divergence, level.paddedCount, grid, faces, level.equations, level.pressure, deposits)
         solvePressure(encoder)
         encoder.setBytes(&step, length: MemoryLayout<Uniforms>.stride, index: 0)
         run(gpu.project, level.paddedCount, grid, faces, level.pressure)
-        run(gpu.advect, n, particles, faces, grid, heads, neighbors, samples[sampleIndex].sum)
-        if step.separateParticles != 0 || step.surfaceTension > 0 || step.useHydrogenMod != 0 {
-            run(gpu.separate, n, particles, heads, neighbors)
+        if let iceLevels, let thermalCells {
+            let columns = Int(step.heatGrid.x + step.heatGrid.y + 2)
+            run(gpu.iceLevels, columns, thermalCells, iceLevels)
+            run(gpu.iceSpan, columns, iceLevels)
+        }
+        run(gpu.advect, n, particles, faces, grid, heads, neighbors, samples[sampleIndex].sum, deposits,
+            iceState ?? level.equations, terrainBuffer ?? level.pressure, thermalState ?? level.pressure,
+            iceLevels ?? level.pressure)
+        if let iceState, let thermalState {
+            run(gpu.iceConnect, n, particles, heads, neighbors, iceState)
+            run(gpu.iceGather, n, particles, neighbors, iceState, thermalState)
+        }
+        // Erosion reads projected grid velocities. Update the bed before
+        // separation so water can resolve both contacts in the same pass.
+        if let bed = terrainBuffer, let scratch = terrainScratch {
+            let columns = Int(step.terrainCount)
+            run(gpu.terrainExchange, columns, bed, scratch, grid, faces)
+            run(gpu.terrainTransport, columns, scratch, bed)
+            if let sandBuffer, sandCount > 0 {
+                run(gpu.terrainResolve, sandCount, bed, scratch, particles, sandBuffer)
+            }
+        }
+        if thermalState != nil || step.terrainCount > 0 || step.separateParticles != 0 || step.surfaceTension > 0 || step.useHydrogenMod != 0 {
+            let pipeline = step.useHydrogenMod != 0 ? gpu.separateBonded : gpu.separate
+            run(pipeline, n, particles, heads, neighbors, terrainBuffer ?? grid, thermalState ?? grid, iceState ?? grid)
         }
         encoder.endEncoding()
     }
@@ -417,6 +625,10 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         #endif
         let newDomain = SIMD2<Float>(height * max(0.2, min(viewport.x / viewport.y, 8)), height)
         let scale = newDomain / uniforms.domainSize
+        for i in terrainStrokes.indices {
+            terrainStrokes[i].start *= scale
+            terrainStrokes[i].end *= scale
+        }
         uniforms.viewportSize = viewport
         uniforms.domainSize = newDomain
         pausedFrameSettings = nil
@@ -441,6 +653,11 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.setBytes(&factor, length: 8, index: 2)
         encoder.dispatchLinear(count: Int(uniforms.numParticles), pipeline: gpu.resize)
+        if let sandBuffer, sandCount > 0 {
+            encoder.setComputePipelineState(gpu.sandResize)
+            encoder.setBuffer(sandBuffer, offset: 0, index: 0)
+            encoder.dispatchLinear(count: sandCount, pipeline: gpu.sandResize)
+        }
         encoder.endEncoding()
         command.commit()
     }
@@ -451,6 +668,16 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         if !hasDrawableSize { resizeDrawable(to: view.drawableSize) }
         guard hasDrawableSize else { return }
         let stopped = isPaused || settings.timeScale <= 0
+        #if os(iOS)
+        if settings.useGyro && settings.useGravity && !stopped && motionManager.isAccelerometerAvailable {
+            if !motionManager.isAccelerometerActive { motionManager.startAccelerometerUpdates() }
+            if let scene = view.window?.windowScene {
+                orientation = scene.effectiveGeometry.interfaceOrientation
+            }
+        } else if motionManager.isAccelerometerActive {
+            motionManager.stopAccelerometerUpdates()
+        }
+        #endif
         if stopped && pausedFrameSettings == settings { return }
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let command = commandQueue.makeCommandBuffer() else { return }
@@ -498,12 +725,15 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         return true
     }
 
-    func encodeFrame(commandBuffer: MTLCommandBuffer, renderPass: MTLRenderPassDescriptor) {
+    func encodeFrame(commandBuffer: MTLCommandBuffer, renderPass: MTLRenderPassDescriptor?) {
         let measure = !isPaused && settings.timeScale > 0 && sampleFlow(commandBuffer)
         syncSettings()
+        if !terrainStrokes.isEmpty { paintTerrain(commandBuffer) }
         if !isPaused && uniforms.dt > 0 {
             if let contact, settings.interactionMode == 3 {
                 emitWater(at: contact, within: commandBuffer)
+            } else if let contact, settings.interactionMode == 6 {
+                emitSand(at: contact, within: commandBuffer)
             }
             let target = uniforms.obstaclePos
             let start = previousBrush ?? target
@@ -523,7 +753,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
             uniforms.time += uniforms.dt
             expansion += (settings.volumeExpansion - expansion) * min(1, 2.4 * uniforms.dt)
         }
-        render(commandBuffer, pass: renderPass)
+        if let renderPass { render(commandBuffer, pass: renderPass) }
     }
 
     // MARK: - Surface reconstruction
@@ -556,10 +786,17 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
                 encoder.setRenderPipelineState(gpu.surface)
                 encoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
                 encoder.setVertexBytes(&uniforms, length: byteCount, index: 1)
+                encoder.setVertexBuffer(iceState ?? particleBuffer, offset: 0, index: 2)
                 encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: count)
+                if let sandBuffer, sandCount > 0 {
+                    encoder.setRenderPipelineState(gpu.sandSurface)
+                    encoder.setVertexBuffer(sandBuffer, offset: 0, index: 0)
+                    encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: sandCount)
+                }
                 encoder.endEncoding()
             }
-            if let filter = command.makeBlitCommandEncoder() {
+            // Pixels samples level zero only. Liquid rebuilds the chain on every draw.
+            if settings.renderMode == .liquid, let filter = command.makeBlitCommandEncoder() {
                 filter.generateMipmaps(for: surfaceTexture)
                 filter.endEncoding()
             }
@@ -570,11 +807,17 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         encoder.setRenderPipelineState(gpu.composite)
         encoder.setFragmentTexture(surfaceTexture, index: 0)
         encoder.setFragmentBytes(&uniforms, length: byteCount, index: 1)
+        encoder.setFragmentBuffer(terrainBuffer ?? particleBuffer, offset: 0, index: 2)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.setRenderPipelineState(gpu.points)
         encoder.setVertexBuffer(particleBuffer, offset: 0, index: 0)
         encoder.setVertexBytes(&uniforms, length: byteCount, index: 1)
         encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: count)
+        if let sandBuffer, sandCount > 0 {
+            encoder.setRenderPipelineState(gpu.sand)
+            encoder.setVertexBuffer(sandBuffer, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: sandCount)
+        }
         if contact != nil {
             encoder.setRenderPipelineState(gpu.brush)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
@@ -590,46 +833,161 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         encoder.setBuffer(particleBuffer, offset: 0, index: 0)
         encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
         encoder.dispatchLinear(count: Int(uniforms.numParticles), pipeline: gpu.shake)
+        if let sandBuffer, sandCount > 0 {
+            encoder.setComputePipelineState(gpu.sandShake)
+            encoder.setBuffer(sandBuffer, offset: 0, index: 0)
+            encoder.dispatchLinear(count: sandCount, pipeline: gpu.sandShake)
+        }
         encoder.endEncoding()
         command.commit()
         pausedFrameSettings = nil
     }
 
-    #if os(macOS)
     var brushRadius: Float {
+        if settings.interactionMode == 6 {
+            return min(6.5 * uniforms.sandDiameter, 0.45 * min(uniforms.domainSize.x, uniforms.domainSize.y))
+        }
         // Pour uses the particle spacing for its nozzle and a fixed cursor.
         let scale: Float = settings.interactionMode == 3 ? 1 : settings.brushScale
-        return min(0.15 * scale, min(uniforms.domainSize.x, uniforms.domainSize.y) * 0.4)
+        let nominal = uniforms.domainSize.y * (settings.interactionMode == 7 ? 0.09 : 0.05)
+        return min(nominal * scale, min(uniforms.domainSize.x, uniforms.domainSize.y) * 0.4)
     }
-    #endif
 
     func brushCenter(_ point: SIMD2<Float>) -> SIMD2<Float> {
-        #if os(macOS)
         let radius = brushRadius
-        #else
-        let radius = uniforms.obstacleRadius
-        #endif
         let margin = SIMD2<Float>(repeating: settings.interactionMode == 0 ? radius + uniforms.particleRadius * 2 : 0)
         return simd_clamp(point, margin, uniforms.domainSize - margin)
     }
 
-    func setObstacle(x: Float, y: Float, reset: Bool) {
+    func setObstacle(x: Float, y: Float, reset: Bool, invertTerrain: Bool = false) {
         guard x.isFinite && y.isFinite else { return }
-        #if os(macOS)
         uniforms.obstacleRadius = brushRadius
-        #endif
         let point = brushCenter(SIMD2(x, y))
+        if settings.interactionMode == 7 {
+            if terrainBuffer == nil {
+                createTerrain(river: false)
+                objectWillChange.send()
+            }
+            let carve = settings.terrainCarve != invertTerrain
+            uniforms.terrainCarve = carve ? 1 : 0
+            terrainStrokes.append(TerrainStroke(start: reset ? point : contact ?? point, end: point,
+                                                 radius: brushRadius, carve: carve ? 1 : 0))
+            pausedFrameSettings = nil
+        }
         if reset || contact == nil { previousBrush = point }
         contact = point
         uniforms.obstaclePos = point
     }
 
     func hideObstacle() {
+        if settings.interactionMode == 7 { pausedFrameSettings = nil }
         previousBrush = nil
         contact = nil
         emissionRemainder = 0
         uniforms.obstaclePos = SIMD2(repeating: -100)
         uniforms.obstacleVel = .zero
+    }
+
+    // MARK: - Terrain
+
+    private func createTerrain(river: Bool) {
+        let count = 512
+        var columns = [SIMD4<Float>](repeating: .zero, count: count)
+        if river {
+            // A high shelf feeds a spillway, a low saddle and a catch basin.
+            func ramp(_ x: Float, _ a: Float, _ b: Float) -> Float {
+                let t = min(1, max(0, (x - a) / (b - a)))
+                return t * t * (3 - 2 * t)
+            }
+            for i in columns.indices {
+                let x = (Float(i) + 0.5) / Float(count)
+                var h: Float = 0.34 + 0.077 * ramp(x, 0.265, 0.325)
+                h -= 0.255 * ramp(x, 0.33, 0.54)
+                h += 0.065 * ramp(x, 0.53, 0.61) - 0.136 * ramp(x, 0.615, 0.76)
+                h += 0.11 * ramp(x, 0.86, 1)
+                h += (0.008 * sin(73 * x) + 0.004 * sin(129 * x)) * ramp(x, 0.29, 0.42)
+                columns[i].x = h * uniforms.domainSize.y
+            }
+        }
+        // The second half records the last hand-shaped surface for shading
+        // deposited silt separately from material exposed by erosion.
+        let bytes = count * MemoryLayout<SIMD4<Float>>.stride
+        terrainBuffer = (columns + columns).withUnsafeBytes {
+            device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)!
+        }
+        terrainScratch = device.makeBuffer(length: bytes, options: .storageModePrivate)!
+        uniforms.terrainCount = UInt32(count)
+        previousStep = 0
+    }
+
+    private func discardTerrain() {
+        terrainStrokes.removeAll(keepingCapacity: true)
+        terrainBuffer = nil
+        terrainScratch = nil
+        uniforms.terrainCount = 0
+        previousStep = 0
+    }
+
+    func clearTerrain() {
+        if settings.interactionMode == 7 { hideObstacle() }
+        discardTerrain()
+        pausedFrameSettings = nil
+        objectWillChange.send()
+    }
+
+    // Consume every pointer segment, even a complete click between two draws.
+    // A zero step tells the contact pass to lift displaced water without
+    // advancing the clock or injecting a velocity while sculpting.
+    private func paintTerrain(_ command: MTLCommandBuffer) {
+        guard let bed = terrainBuffer, let scratch = terrainScratch, let grid,
+              let encoder = command.makeComputeCommandEncoder() else { return }
+        var paint = uniforms
+        paint.dt = 0
+        var count = UInt32(terrainStrokes.count)
+        let strokes = terrainStrokes.withUnsafeBytes {
+            device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)!
+        }
+        encoder.label = "Water • sculpt riverbed"
+        encoder.setBytes(&paint, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setBuffer(bed, offset: 0, index: 1)
+        encoder.setBuffer(scratch, offset: 0, index: 2)
+        encoder.setComputePipelineState(gpu.terrainPaint)
+        encoder.setBuffer(strokes, offset: 0, index: 3)
+        encoder.setBytes(&count, length: 4, index: 4)
+        encoder.dispatchLinear(count: Int(paint.terrainCount), pipeline: gpu.terrainPaint)
+        encoder.setComputePipelineState(gpu.terrainResolve)
+        encoder.setBuffer(particleBuffer, offset: 0, index: 3)
+        encoder.setBuffer(sandBuffer ?? grid, offset: 0, index: 4)
+        encoder.dispatchLinear(count: max(Int(paint.numParticles), sandCount), pipeline: gpu.terrainResolve)
+        encoder.endEncoding()
+        terrainStrokes.removeAll(keepingCapacity: true)
+        previousStep = 0
+    }
+
+    func clearSand() {
+        if settings.interactionMode == 6 { hideObstacle() }
+        uniforms.sandCount = 0
+        sand = nil
+        pausedFrameSettings = nil
+        objectWillChange.send()
+    }
+
+    private func emitSand(at position: SIMD2<Float>, within command: MTLCommandBuffer) {
+        emissionRemainder += uniforms.dt * 600 * min(3, max(0.25, settings.sandRate))
+        let count = min(Int(emissionRemainder), sandLimit - sandCount)
+        emissionRemainder -= floor(emissionRemainder)
+        guard count > 0, let encoder = command.makeComputeCommandEncoder() else { return }
+        if sand == nil {
+            sand = SandStorage(device: device, capacity: sandLimit, bins: binCount, cells: levels[0].paddedCount)
+        }
+        var emit = EmitUniforms(position: position, startIndex: uniforms.sandCount, count: UInt32(count))
+        encoder.setComputePipelineState(gpu.sandEmit)
+        encoder.setBuffer(sandBuffer, offset: 0, index: 0)
+        encoder.setBytes(&emit, length: MemoryLayout<EmitUniforms>.stride, index: 1)
+        encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+        encoder.dispatchLinear(count: count, pipeline: gpu.sandEmit)
+        encoder.endEncoding()
+        uniforms.sandCount += UInt32(count)
     }
 
     private func emitWater(at position: SIMD2<Float>, within command: MTLCommandBuffer) {
@@ -659,6 +1017,18 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         }
     }
 
+    #if os(iOS)
+    // Core Motion axes stay fixed to the device as the interface rotates.
+    static func screenGravity(_ acceleration: SIMD2<Float>, orientation: UIInterfaceOrientation) -> SIMD2<Float> {
+        switch orientation {
+        case .landscapeLeft: SIMD2(acceleration.y, -acceleration.x)
+        case .landscapeRight: SIMD2(-acceleration.y, acceleration.x)
+        case .portraitUpsideDown: -acceleration
+        default: acceleration
+        }
+    }
+    #endif
+
     private func syncSettings() {
         let scale = min(2, max(0, settings.timeScale))
         uniforms.dt = scale / 60
@@ -680,15 +1050,15 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         uniforms.flipRatio = settings.preset == .calm ? 0.84 : (settings.preset == .crystal ? 0.9 : 0.955)
         uniforms.gravity = settings.useGravity ? SIMD2(0, -9.8) : .zero
         #if os(iOS)
-        if settings.useGyro, let data = motionManager.accelerometerData {
+        if settings.useGyro, settings.useGravity, let data = motionManager.accelerometerData {
             let a = data.acceleration
-            uniforms.gravity = SIMD2(Float(a.x), Float(a.y)) * 14.7
+            uniforms.gravity = Self.screenGravity(SIMD2(Float(a.x), Float(a.y)), orientation: orientation) * 14.7
             if a.x * a.x + a.y * a.y + a.z * a.z > 6.25 && !isPaused && scale > 0 {
                 applyShakeImpulse()
             }
         }
         #else
-        if settings.useGyro {
+        if settings.useGyro && settings.useGravity {
             uniforms.gravity = macOSKeyGravity
         } else if macOSKeyGravity != SIMD2<Float>(0, -9.8) {
             macOSKeyGravity = SIMD2(0, -9.8)
@@ -696,6 +1066,7 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         #endif
         uniforms.renderMode = Int32(settings.renderMode.rawValue)
         uniforms.showGrid = settings.showGrid ? 1 : 0
+        uniforms.showTemperature = settings.showTemperature ? 1 : 0
         uniforms.pixelSize = settings.pixelSize
         uniforms.surfaceTension = settings.surfaceTension
         uniforms.zoomLevel = settings.zoomLevel
@@ -704,11 +1075,11 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         uniforms.hydrogenStrength = settings.hydrogenStrength
         uniforms.refractStrength = settings.refractStrength
         uniforms.sssIntensity = settings.sssIntensity
-        #if os(macOS)
         uniforms.obstacleRadius = brushRadius
         if let contact { uniforms.obstaclePos = brushCenter(contact) }
-        #endif
         uniforms.interactionMode = Int32(settings.interactionMode)
+        uniforms.sandFriction = min(1, max(0, settings.sandFriction))
+        uniforms.erosionRate = min(3, max(0, settings.erosionRate))
         uniforms.interactionStrength = settings.interactionStrength
         uniforms.compensateDrift = settings.compensateDrift ? 1 : 0
         uniforms.separateParticles = settings.separateParticles ? 1 : 0
@@ -786,6 +1157,15 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
 
     func resetToEditableRegion() {
         hideObstacle()
+        discardTerrain()
+        thermalState = nil
+        thermalCells = nil
+        thermalFlux = nil
+        iceState = nil
+        iceLevels = nil
+        initialTemperature = settings.temperature
+        uniforms.sandCount = 0
+        sand = nil
         uniforms.time = 0
         fastFlow = false
         for i in samples.indices { samples[i].count = 0 }
@@ -799,6 +1179,9 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         switch spawnShape {
         case .box:
             spawn = fittedHexagonalPositions(in: region, targetCount: target)
+        case .river:
+            createTerrain(river: true)
+            spawn = fittedHexagonalPositions(in: region, targetCount: target)
         case .random(let seed):
             let spacing = ParticleSpawn2D.hexSpacing(for: region.area, targetCount: target, minimumSpacing: 0)
             spawn = (ParticleSpawn2D.randomPositions(in: region, targetCount: target, seed: seed), spacing)
@@ -807,6 +1190,11 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         }
         uniforms.numParticles = UInt32(spawn.positions.count)
         uniforms.visualParticleRadius = spawn.spacing * 0.46
+        // At very coarse resolutions, 8,192 water-sized grains could fill
+        // the tank several times. Keep room for water above a packed bed.
+        let diameter = uniforms.sandDiameter
+        let tankArea = uniforms.domainSize.x * uniforms.domainSize.y
+        sandLimit = min(8_192, Int(0.30 * tankArea / (diameter * diameter)))
         configureGrid()
         syncSettings()
         var rng = ParticleLabRandomGenerator(seed: 0xD09E)
@@ -833,6 +1221,13 @@ final class WaterSimulationEngine: NSObject, ObservableObject, MTKViewDelegate {
         spawnShape = .box
         let d = uniforms.domainSize
         setEditableRegion(min: d * SIMD2(0.01, 0.01), max: d * SIMD2(0.38, 0.84))
+        resetSimulation()
+    }
+
+    func resetToRiver() {
+        spawnShape = .river
+        let d = uniforms.domainSize
+        setEditableRegion(min: d * SIMD2(0.008, 0.35), max: d * SIMD2(0.265, 0.93))
         resetSimulation()
     }
 

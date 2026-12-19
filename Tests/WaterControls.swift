@@ -49,10 +49,22 @@ struct WaterControls {
             precondition(window.performKeyEquivalent(with: key(text, code, modifiers)), "Shortcut \(text) was not handled")
             settle()
         }
-        func mouse(_ type: NSEvent.EventType, at point: CGPoint, count: Int = 1) -> NSEvent {
-            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+        func mouse(_ type: NSEvent.EventType, at point: CGPoint, count: Int = 1,
+                   modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers,
                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                                context: nil, eventNumber: 1, clickCount: count, pressure: 1)!
+        }
+
+        // The five scenes and eight brush tools must fit the compact HUD too.
+        for width: CGFloat in [800, 1024] {
+            window.setContentSize(CGSize(width: width, height: 760))
+            settle { metal.bounds.width == width && hasHUD() && hudNames.allSatisfy {
+                metal.bounds.insetBy(dx: -1, dy: -1).contains(metal.excludedControls[$0]!)
+            } }
+            let scenes = metal.excludedControls["scenes"]!
+            precondition(!scenes.intersects(metal.excludedControls["options"]!))
+            precondition(!scenes.intersects(metal.excludedControls["back"]!))
         }
 
         let quarter = CGPoint(x: metal.bounds.width / 4, y: metal.bounds.height / 4)
@@ -82,7 +94,7 @@ struct WaterControls {
 
         // Loading a scene fits the camera and resets the clock, even on repeat.
         var loadedPool: ParticleSpawnRegion2D?
-        for (scene, code) in [("2", UInt16(19)), ("3", 20), ("4", 21), ("1", 18), ("1", 18)] {
+        for (scene, code) in [("5", UInt16(23)), ("2", 19), ("3", 20), ("4", 21), ("1", 18), ("1", 18)] {
             engine.uniforms.time = 10
             engine.waterViewport.magnify(by: 2, around: SIMD2(0.5, 0.5))
             press(scene, code, .command)
@@ -93,6 +105,7 @@ struct WaterControls {
             case "2": precondition(fraction.x < 0.4 && fraction.y > 0.8)
             case "3": precondition(fraction.x > 0.9 && fraction.y > 0.9)
             case "4": precondition(distance(fraction, SIMD2(repeating: 0.54)) < 0.01)
+            case "5": precondition(engine.uniforms.terrainCount > 0 && engine.settings.interactionMode == 7)
             default:
                 // The initial drawable scales the provisional domain. An explicit
                 // Pool load rebuilds the fixed wall margin at the current aspect.
@@ -108,13 +121,23 @@ struct WaterControls {
             settle { metal.excludedControls["inspector"] != nil }
             precondition(metal.isDrawerOpen && metal.canUseTool && reachesCanvas(center))
             let panel = checkControl("inspector")
+            if shortcut == "l" {
+                precondition(!engine.settings.showTemperature)
+                press("m", 46)
+                precondition(engine.settings.showTemperature && engine.settings.renderMode == .liquid)
+            }
             press("i", 34)
             settle { metal.excludedControls["inspector"] == nil && reachesCanvas(panel) }
             precondition(!metal.isDrawerOpen)
+            if shortcut == "l" {
+                press("m", 46)
+                precondition(!engine.settings.showTemperature && !metal.isDrawerOpen)
+            }
         }
 
         let tools: [(String, UInt16, Int)] = [
-            ("w", 13, 3), ("p", 35, 2), ("s", 1, 1), ("f", 3, 4), ("t", 17, 5), ("o", 31, 0)
+            ("w", 13, 3), ("a", 0, 6), ("b", 11, 7), ("p", 35, 2), ("s", 1, 1),
+            ("f", 3, 4), ("t", 17, 5), ("o", 31, 0)
         ]
         for (shortcut, code, mode) in tools {
             press(shortcut, code)
@@ -166,6 +189,37 @@ struct WaterControls {
         engine.uniforms.time = 7.5
         press(" ", 49)
         precondition(engine.isPaused && !metal.isEditing && !metal.canUseTool)
+        // A paused user can draw the bed and temporarily reverse the brush.
+        press("b", 11)
+        precondition(metal.canUseTool && !engine.settings.terrainCarve)
+        press("b", 11)
+        settle { metal.excludedControls["inspector"] != nil }
+        _ = checkControl("inspector")
+        press("i", 34)
+        settle { metal.excludedControls["inspector"] == nil }
+        let terrainRadius = engine.brushRadius
+        press("]", 30)
+        precondition(abs(engine.brushRadius - terrainRadius * 1.1) < 0.0001)
+        press("[", 33)
+        engine.clearTerrain()
+        metal.mouseMoved(with: mouse(.mouseMoved, at: quarter))
+        precondition(!ring.isHidden)
+        let raiseColor = ring.borderColor
+        metal.mouseDown(with: mouse(.leftMouseDown, at: quarter))
+        metal.mouseDragged(with: mouse(.leftMouseDragged, at: center))
+        precondition(engine.uniforms.terrainCarve == 0)
+        metal.mouseUp(with: mouse(.leftMouseUp, at: center))
+        precondition(engine.uniforms.terrainCount > 0)
+        metal.mouseMoved(with: mouse(.mouseMoved, at: center, modifiers: .option))
+        precondition(!ring.isHidden && ring.borderColor != raiseColor)
+        metal.mouseDown(with: mouse(.leftMouseDown, at: center, modifiers: .option))
+        metal.mouseDragged(with: mouse(.leftMouseDragged, at: quarter, modifiers: .option))
+        precondition(engine.uniforms.terrainCarve == 1)
+        metal.mouseUp(with: mouse(.leftMouseUp, at: quarter))
+        precondition(!engine.settings.terrainCarve && ring.borderColor == raiseColor)
+        precondition(engine.isPaused && engine.uniforms.time == 7.5 && engine.uniforms.obstaclePos.x < 0)
+        press("o", 31)
+        precondition(!metal.canUseTool)
         press(" ", 49)
         precondition(!engine.isPaused && !metal.isEditing && engine.uniforms.time == 7.5)
         press("e", 14)

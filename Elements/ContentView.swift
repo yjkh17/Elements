@@ -92,15 +92,13 @@ struct ContentView: View {
                 simulatorView(for: selectedSimulator)
                     .transition(.asymmetric(insertion: .opacity, removal: .opacity))
             } else {
-                MainMenuView(
-                    highlightedSimulator: $highlightedSimulator,
-                    launch: { simulator in
-                        withAnimation(.spring(response: 0.46, dampingFraction: 0.85)) {
-                            selectedSimulator = simulator
-                        }
-                    }
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                #if os(iOS)
+                TouchStudioView(launch: launch)
+                    .transition(.opacity)
+                #else
+                MainMenuView(highlightedSimulator: $highlightedSimulator, launch: launch)
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                #endif
             }
         }
     }
@@ -118,6 +116,12 @@ struct ContentView: View {
             FluidView(onExit: exitToMenu)
         case .sand:
             SandView(onExit: exitToMenu)
+        }
+    }
+
+    private func launch(_ simulator: SimulatorType) {
+        withAnimation(.spring(response: 0.46, dampingFraction: 0.85)) {
+            selectedSimulator = simulator
         }
     }
 
